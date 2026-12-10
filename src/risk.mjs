@@ -4,9 +4,9 @@
 //   · <stableDir>/breaker-state.json  —— 熔断器持久化状态（v2 多桶 / v1 扁平兼容）
 //   · openclaw.json                   —— WS 传输模式（relay/off/auto），按 openclaw.mjs
 //     的 4 段优先级解析：MARVIS_WS_CONFIG > <marvis根>/native/openclaw.json >
-//     <stableDir>/openclaw.json > <marvis根>/openclaw.json
+//     <options.nativeDir|env MARVIS_NATIVE_DIR>/openclaw.json > <marvis根>/openclaw.json
 //   · <stableDir>/timing.jsonl        —— 每请求分段耗时（最近 N 条统计 p50/p95/错误）；
-//     0.1.1 改文件尾倒读（64KB 块），不足时补读滚动档 timing.jsonl.1
+//     0.1.2 改文件尾倒读（64KB 块 + 字节累积后整体 UTF-8 解码），不足时补读滚动档 timing.jsonl.1
 // stableDir 解析与 breaker.mjs / localgateway.mjs 一致：
 //   options.nativeDir > env MARVIS_NATIVE_DIR > ~/.magpie-marvis-native（每次调用解析，不缓存）。
 //
@@ -45,6 +45,9 @@ function clampInt(v) {
   const n = Number(v)
   return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0
 }
+function riskScope() {
+  return String(process.env.MARVIS_RISK_SCOPE ?? "").trim().toLowerCase() === "global" ? "global" : "account"
+}
 
 /** 稳定资产目录（每次调用解析，测试可改 MARVIS_NATIVE_DIR） */
 export function stableDir(options = {}) {
@@ -70,7 +73,14 @@ function readBreakerState(dir) {
   if (data.version === 2 && data.accounts && typeof data.accounts === "object") {
     const out = {}
     for (const [k, v] of Object.entries(data.accounts)) {
-      if (v && typeof v === "object") out[k] = v
+      if (!v || typeof v !== "object") continue
+      // 0.1.2：照抄 breaker.mjs 0.8.1 自愈——account 作用域下无 reason 的全局桶
+      // 残留冷却只保留计数、丢弃 openedAt，否则诊断把已自愈的桶误报 open/anyOpen。
+      if (k === GLOBAL_BUCKET && !v.reason && riskScope() !== "global" && Number(v.openedAt) > 0) {
+        out[k] = { ...v, openedAt: 0, stale: true }
+      } else {
+        out[k] = v
+      }
     }
     return out
   }
@@ -87,6 +97,19 @@ function readBreakerState(dir) {
   return {}
 }
 
+/** 本次冷却的实际时长：优先用落盘事件里的 cooldownMs（breaker.mjs 开闸时已含 ±10% jitter），
+ *  没有事件才回落到公式。否则诊断会系统性提前/延后最多 10% 判 half-open。 */
+function activeCooldownOf(s, base, consecutiveOpens) {
+  const events = Array.isArray(s.events) ? s.events : []
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const e = events[i]
+    if (!e || !["open", "reopen", "cross-account"].includes(e.type)) continue
+    const ms = Number(e.cooldownMs)
+    if (Number.isFinite(ms) && ms >= 0) return ms
+  }
+  return Math.min(base * 2 ** consecutiveOpens, MAX_COOLDOWN_MS)
+}
+
 /** 按 breaker.mjs 的退避公式判定每个桶的状态 */
 function breakerBuckets(state, nowMs) {
   const base = intEnv("MARVIS_RISK_COOLDOWN_MS", DEFAULT_COOLDOWN_MS, { allowZero: true })
@@ -101,14 +124,15 @@ function breakerBuckets(state, nowMs) {
     }
     let stateName = "closed"
     let retryAfterMs = 0
+    let cooldownMs = 0
     if (openedAt > 0 && base > 0) {
-      const capped = Math.min(base * 2 ** consecutiveOpens, MAX_COOLDOWN_MS)
+      cooldownMs = activeCooldownOf(s, base, consecutiveOpens)
       const elapsed = nowMs - openedAt
-      if (elapsed >= capped) {
+      if (elapsed >= cooldownMs) {
         stateName = "half-open"
       } else {
         stateName = "open"
-        retryAfterMs = Math.max(0, capped - elapsed)
+        retryAfterMs = Math.max(0, cooldownMs - elapsed)
       }
     }
     return {
@@ -118,8 +142,10 @@ function breakerBuckets(state, nowMs) {
       failures,
       consecutiveOpens,
       openedAt,
+      cooldownMs,
       retryAfterMs,
       reason: typeof s.reason === "string" ? s.reason : "",
+      stale: Boolean(s.stale),
       // 0.1.1：events[] 只给条数，绝不把整个事件环透传进返回值（真实文件里它是体积大头）
       eventsCount: Array.isArray(s.events) ? s.events.length : 0,
     }
@@ -131,10 +157,16 @@ function breakerBuckets(state, nowMs) {
  *  不再只读 stableDir 一段（否则 npm 侧 native/openclaw.json 生效时诊断失真）。 */
 function transportStatus(dir, options = {}) {
   const marvisRoot = resolveMarvisRoot(options)
+  // 0.1.2：第 3 段与 openclaw.mjs 的 NATIVE_DIR 同源；tools 自有 options.nativeDir
+  //   优先（诊断可指向任意目录，未设时才完全等同 openclaw.mjs 的 env > <marvis根>/native）
+  const nativeDir =
+    (typeof options?.nativeDir === "string" && options.nativeDir.trim()) ||
+    process.env.MARVIS_NATIVE_DIR?.trim() ||
+    join(marvisRoot, "native")
   const candidates = [
     process.env.MARVIS_WS_CONFIG,
     join(marvisRoot, "native", "openclaw.json"),
-    join(dir, "openclaw.json"),
+    join(nativeDir, "openclaw.json"),
     join(marvisRoot, "openclaw.json"),
   ]
   let cfg = {}
@@ -148,8 +180,10 @@ function transportStatus(dir, options = {}) {
       break
     }
   }
-  const fileMode = String(cfg.mode ?? "").trim().toLowerCase()
-  const envMode = String(process.env.MARVIS_WS_MODE ?? "").trim().toLowerCase()
+  // 0.1.2：不 trim —— openclaw.mjs 的 env() 只做 String(v)，" relay " 会被归一到 auto；
+  //   诊断必须与真实行为一致，不能把带空白的配置报成 relay。
+  const fileMode = String(cfg.mode ?? "").toLowerCase()
+  const envMode = String(process.env.MARVIS_WS_MODE ?? "").toLowerCase()
   const raw = envMode || fileMode
   const normalized = raw === "remote" ? "relay" : ["relay", "off"].includes(raw) ? raw : "auto"
   const preskipOn = String(process.env.MARVIS_WS_ONLY_PRESKIP ?? "1").trim() !== "0"
@@ -160,7 +194,15 @@ function transportStatus(dir, options = {}) {
     configFile, // 0.1.1：实际命中的配置文件（4 段优先级里第一个存在的）
     envMode,
     override: Boolean(envMode && fileMode && envMode !== fileMode),
-    relayUrl: String(cfg.relayUrl ?? process.env.MARVIS_WS_URL ?? "ws://127.0.0.1:10123/"),
+    // 0.1.2：照抄 openclaw.mjs buildCfg 全链：
+    //   env MARVIS_WS_URL > f.url > env MARVIS_LOCAL_WS > f.relayUrl > 默认
+    relayUrl: String(
+      process.env.MARVIS_WS_URL ||
+      cfg.url ||
+      process.env.MARVIS_LOCAL_WS ||
+      cfg.relayUrl ||
+      "ws://127.0.0.1:10123/",
+    ),
     wsOnlyPreskip: preskipOn && autoWsOn,
     wsOnlyPreskipEnv: String(process.env.MARVIS_WS_ONLY_PRESKIP ?? "1"),
     autoWsModels: autoWsOn,
@@ -186,8 +228,9 @@ function percentile(sortedAsc, q) {
   return sortedAsc[idx]
 }
 
-/** 0.1.1：从文件尾按 64KB 块倒读最近 limit 条完整行（不再整读 949KB+ 只为末 N 行）。
- *  返回时间正序的可解析记录数组；坏行/半行跳过。 */
+/** 0.1.2：从文件尾按 64KB 块倒读最近 limit 条完整行。
+ *  字节级累积后再整体解码（Buffer.concat → utf8），避免跨块切断多字节 UTF-8
+ *  产生 U+FFFD 静默乱码；返回时间正序的可解析记录数组，坏行/半行跳过。 */
 function tailRecords(file, limit) {
   const out = []
   if (!existsSync(file)) return out
@@ -197,18 +240,21 @@ function tailRecords(file, limit) {
     const size = statSync(file).size
     const CHUNK = 64 * 1024
     let pos = size
-    let carry = ""
+    /** @type {Buffer[]} 按文件正序累积的尾部块 */
+    const bufs = []
     while (pos > 0 && out.length < limit) {
       const start = Math.max(0, pos - CHUNK)
       const len = pos - start
       const buf = Buffer.alloc(len)
       readSync(fd, buf, 0, len, start)
-      const text = buf.toString("utf8") + carry
+      bufs.unshift(buf)
+      const text = Buffer.concat(bufs).toString("utf8")
       const lines = text.split("\n")
-      // 第一段可能是不完整行（除非已到文件头），留到下一轮与更前面的块拼接
-      carry = start > 0 ? lines.shift() : ""
-      for (let i = lines.length - 1; i >= 0 && out.length < limit; i -= 1) {
-        const line = lines[i].trim()
+      // 未到文件头时第一段可能是半行，不参与解析；到文件头后全部完整
+      const complete = start === 0 ? lines : lines.slice(1)
+      out.length = 0
+      for (let i = complete.length - 1; i >= 0 && out.length < limit; i -= 1) {
+        const line = complete[i].trim()
         if (!line) continue
         try {
           const r = JSON.parse(line)
@@ -218,15 +264,7 @@ function tailRecords(file, limit) {
         }
       }
       pos = start
-    }
-    // 文件头那一段（carry）也是完整行来源
-    if (carry && out.length < limit) {
-      try {
-        const r = JSON.parse(carry.trim())
-        if (r && typeof r === "object") out.push(r)
-      } catch {
-        /* 坏行跳过 */
-      }
+      if (start === 0) break
     }
   } catch {
     /* 读不了就返回已采集部分 */
@@ -305,10 +343,11 @@ export async function executeRisk(args = {}, ctx = {}, options = {}) {
   const open = buckets.filter((b) => b.state === "open")
   // 0.1.1：共因闸（0.9.26 最关键的语义）——配置 + 全局桶是否已被 trip。
   //   breaker.mjs 里只有 trip()（跨账号共因）产生的全局冷却带 reason；
-  //   据此判定「全局桶 open 且 reason 非空」= 共因闸已升级为通道级冷却。
+  //   据此判定「全局桶 open（冷却未到期）且 reason 非空」= 共因闸已升级为通道级冷却。
+  //   half-open 表示冷却已到期、breaker 正在放行探测请求，不能再报 tripped。
   const consensusN = intEnv("MARVIS_RISK_CONSENSUS", DEFAULT_CONSENSUS, { allowZero: true })
   const globalBucket = buckets.find((b) => b.bucket === GLOBAL_BUCKET)
-  const consensusTripped = Boolean(globalBucket && globalBucket.state !== "closed" && globalBucket.reason)
+  const consensusTripped = Boolean(globalBucket && globalBucket.state === "open" && globalBucket.reason)
   return {
     source: "local-files",
     network: false,

@@ -11,7 +11,9 @@
 // ⚠ ctx.abort（宿主 55s AbortSignal）必须透传：与每账号 15s 超时合并。
 // ⚠ 0.1.1：总预算 45s（< 宿主 55s）。N 账号串行 N×15s 可能超预算——超出即返回
 //   已采集部分 + {timedOut:true, pending:[...]}，不再让 agent 误读成「账号都坏了」。
-//   错误项带 code（http_401 / net_* / aborted / no_data / budget），可区分重登/抖动/取消。
+//   错误项带 code（http_401 / net_* / aborted / timeout / no_data / error），可区分重登/抖动/取消。
+// ⚠ 0.1.2：每账号超时按**剩余总预算**钳制（min(15s, 45s-elapsed)），且计时从惰性
+//   import 之前起算——否则 elapsed=44.9s 时新账号仍拿满 15s，最坏 60s 击穿宿主 55s。
 
 import { marvisModule } from "./marvis-src.mjs"
 import { readMarvisAccounts, filterAccounts } from "./accounts.mjs"
@@ -37,6 +39,9 @@ function errorCode(err, status) {
   if (Number.isFinite(status) && status >= 400) return `http_${status}`
   const name = String(err?.name ?? "")
   const msg = String(err?.message ?? err ?? "")
+  // Node/Bun 的 AbortSignal.timeout 抛 TimeoutError（文案含 timeout），与宿主取消区分。
+  // 注意别把网络码 ETIMEDOUT 误吞成 timeout：只认 TimeoutError / "timed out" 短语。
+  if (name === "TimeoutError" || /\btimed out\b|operation was aborted due to timeout/i.test(msg)) return "timeout"
   if (name === "AbortError" || /abort/i.test(msg)) return "aborted"
   const m = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up/i.exec(msg)
   if (m) return `net_${m[0].toLowerCase().replace(/\s+/g, "_")}`
@@ -61,19 +66,21 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
     throw Object.assign(new Error(`没有匹配「${args.account}」的 marvis 账号。`), { status: 400 })
   }
 
+  // 0.1.2：预算计时从惰性 import 之前起算（native SDK 加载也吃宿主 55s）
+  const startedAt = Date.now()
   // 惰性复用 marvis 的钱包签名 / 直连 fetch / BASE（与 usage.mjs 同一份实现）
   const { businessHeaders } = await marvisModule("src/marvis/protocol.mjs", options, ["businessHeaders"])
   const { directFetch } = await marvisModule("src/marvis/directnet.mjs", options, ["directFetch"])
   const { BASE } = await marvisModule("src/context.mjs", options, ["BASE"])
   const WALLET_URL = `${BASE}/v3/marvis_get_wallet`
 
-  const startedAt = Date.now()
   const accounts = []
   const pending = []
   let timedOut = false
   for (const { displayName, acct } of picked) {
     // 总预算耗尽：剩下的账号不再发请求，记入 pending（部分结果语义）
-    if (Date.now() - startedAt >= TOTAL_BUDGET_MS) {
+    const remaining = TOTAL_BUDGET_MS - (Date.now() - startedAt)
+    if (remaining <= 0) {
       timedOut = true
       pending.push(displayName)
       continue
@@ -84,12 +91,16 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
       continue
     }
     const body = "{}"
+    // 0.1.2：剩余预算不足一个完整账号窗口时，超时只能算「预算不足、未测」，
+    //   不能记成账号自身 timeout（否则 agent 会建议重登/换号）。
+    const budgetClamped = remaining < PER_ACCOUNT_MS
     try {
       const res = await directFetch(WALLET_URL, {
         method: "POST",
         headers: businessHeaders(acct, { query: body, method: "POST" }),
         body,
-        signal: mergeSignal(ctx.abort, PER_ACCOUNT_MS),
+        // 0.1.2：按剩余预算钳制，绝不让最后一个账号把总时长顶过 45s
+        signal: mergeSignal(ctx.abort, Math.min(PER_ACCOUNT_MS, remaining)),
       })
       const text = await res.text()
       if (!res.ok) {
@@ -107,11 +118,21 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
       const frozen = finite(data.frozen_tokens) ?? 0
       accounts.push({ displayName, avail, total, frozen })
     } catch (err) {
+      const code = errorCode(err)
+      // 预算钳制导致的超时 / 宿主取消：账号没拿到公平探测窗口，进 pending。
+      if (
+        (budgetClamped && code === "timeout") ||
+        (ctx.abort?.aborted && (code === "timeout" || code === "aborted"))
+      ) {
+        timedOut = true
+        pending.push(displayName)
+        continue
+      }
       // 单账号失败不拖死整次查询；错误文案不含令牌
       accounts.push({
         displayName,
         error: String(err?.message ?? err).slice(0, 200),
-        code: errorCode(err),
+        code,
         avail: null,
         total: null,
         frozen: null,

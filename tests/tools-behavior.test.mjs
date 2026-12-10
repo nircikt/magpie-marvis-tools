@@ -399,7 +399,7 @@ test("maskId：短串原样、长串首4尾4", () => {
   assert.equal(maskId("0123456789abcdef"), "0123…cdef")
 })
 
-// ───────────────────────── ⑤ 0.1.1 回归（审计修复项）────────────────────���────
+// ───────────────────────── ⑤ 0.1.1 回归（审计修复项）────────────────────────
 test("accounts：{type:api,key} 形状可读且 key 优先于残留 access（M2）", async () => {
   const dir = tmpDir("auth-keyshape")
   writeAuth(dir, {
@@ -410,8 +410,8 @@ test("accounts：{type:api,key} 形状可读且 key 优先于残留 access（M2�
   const realFetch = globalThis.fetch
   const seenTokens = []
   globalThis.fetch = mockFetch(async (url, init) => {
-    // businessHeaders 会把令牌放进签名头；这里只验证请求数与返回形状
-    seenTokens.push(String(init?.headers?.["Ual-Access-Token"] ?? init?.headers?.["ual-access-token"] ?? ""))
+    // businessHeaders 把令牌放进 Ual-Access-Access-Token；收集后断言三种形状都用了正确令牌
+    seenTokens.push(String(init?.headers?.["Ual-Access-Access-Token"] ?? init?.headers?.["ual-access-access-token"] ?? ""))
     return { ok: true, status: 200, text: async () => JSON.stringify({ data: { total_tokens: "10", used_tokens: "1", avail_tokens: "9" } }) }
   })
   try {
@@ -420,6 +420,7 @@ test("accounts：{type:api,key} 形状可读且 key 优先于残留 access（M2�
     assert.equal(out.count, 3, "api 形状 / 新旧并存 / 老 access 三种账号都要读到")
     const dump = JSON.stringify(out)
     assert.ok(!dump.includes("TOKEN-"), "任何令牌都不进返回值")
+    assert.deepEqual(new Set(seenTokens), new Set(["TOKEN-new", "TOKEN-current", "TOKEN-old"]), "请求头必须用各账号现行令牌（key 优先）")
   } finally {
     globalThis.fetch = realFetch
   }
@@ -469,7 +470,7 @@ test("marvis_risk_status：events[] 只给条数不透传 + consensus 段表达�
     breaker: {
       version: 2,
       accounts: {
-        "*": { consecutiveOpens: 0, openedAt: now - 1000, failures: 9, reason: "cross-account", label: "跨账号共因", events: Array.from({ length: 50 }, (_, i) => ({ at: now - i, type: "open", cooldownMs: 1000 })) },
+        "*": { consecutiveOpens: 0, openedAt: now - 1000, failures: 9, reason: "cross-account", label: "跨账号共因", events: Array.from({ length: 50 }, (_, i) => ({ at: now - i, type: "open", cooldownMs: 900000 })) },
         acctA: { consecutiveOpens: 0, openedAt: 0, failures: 2, events: [{ at: now, type: "open", cooldownMs: 1 }] },
       },
     },
@@ -477,7 +478,7 @@ test("marvis_risk_status：events[] 只给条数不透传 + consensus 段表达�
   const plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir })
   const out = await plugin.tool.marvis_risk_status.execute({}, {})
   const dump = JSON.stringify(out)
-  assert.ok(!dump.includes('"cooldownMs"'), "events 数组本体不得进返回值")
+  assert.ok(!dump.includes('"events"'), "events 数组本体不得进返回值")
   const glob = out.breaker.buckets.find((b) => b.bucket === "*")
   assert.equal(glob.eventsCount, 50, "events 只给条数")
   assert.equal(out.breaker.consensus.n, 3, "默认 consensus=3（0.9.26）")
@@ -522,12 +523,13 @@ test("marvis_risk_status：ctx.abort 已取消 → 400 + code:cancelled", async 
   )
 })
 
-test("marvis_quota：错误分类 code（http_401 / net_* / aborted）", async () => {
+test("marvis_quota：错误分类 code（http_401 / net_* / aborted / timeout）", async () => {
   const dir = tmpDir("quota-codes")
   writeAuth(dir, {
     "marvis#a": { accountId: "A", access: "TOKEN-a", metadata: { openid: "openidA" } },
     "marvis#b": { accountId: "B", access: "TOKEN-b", metadata: { openid: "openidB" } },
     "marvis#c": { accountId: "C", access: "TOKEN-c", metadata: { openid: "openidC" } },
+    "marvis#d": { accountId: "D", access: "TOKEN-d", metadata: { openid: "openidD" } },
   })
   const realFetch = globalThis.fetch
   let n = 0
@@ -535,7 +537,8 @@ test("marvis_quota：错误分类 code（http_401 / net_* / aborted）", async (
     n += 1
     if (n === 1) return { ok: false, status: 401, text: async () => "{}" }
     if (n === 2) throw Object.assign(new Error("read ECONNRESET"), { name: "Error" })
-    throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" })
+    if (n === 3) throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" })
+    throw Object.assign(new Error("connect ETIMEDOUT 1.2.3.4:443"), { name: "Error" })
   })
   try {
     const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
@@ -544,6 +547,7 @@ test("marvis_quota：错误分类 code（http_401 / net_* / aborted）", async (
     assert.equal(byName.A.code, "http_401")
     assert.equal(byName.B.code, "net_econnreset")
     assert.equal(byName.C.code, "aborted")
+    assert.equal(byName.D.code, "net_etimedout", "网络码 ETIMEDOUT 不得误判成本地 timeout")
   } finally {
     globalThis.fetch = realFetch
   }
@@ -583,4 +587,245 @@ test("marvisModule：缺导出 → 501 + requiredExports 清单（M5）", async 
     () => marvisModule("src/context.mjs", { marvisDir: MARVIS_ROOT }, ["BASE", "definitelyNotAnExport"]),
     (err) => err.status === 501 && Array.isArray(err.requiredExports) && err.requiredExports.includes("definitelyNotAnExport"),
   )
+})
+
+// ───────────────────────── ⑥ 0.1.2 审计修复回归 ─────────────────────────
+test("marvis_quota：每账号超时按剩余预算钳制，不击穿 45s（B1）", async (t) => {
+  const dir = tmpDir("quota-clamp")
+  writeAuth(dir, {
+    "marvis#a": { accountId: "A", access: "TOKEN-a", metadata: { openid: "openidA" } },
+    "marvis#b": { accountId: "B", access: "TOKEN-b", metadata: { openid: "openidB" } },
+  })
+  const realNow = Date.now
+  const realTimeout = AbortSignal.timeout
+  const base = realNow()
+  let offset = 0
+  const timeouts = []
+  Date.now = () => base + offset
+  AbortSignal.timeout = (ms) => { timeouts.push(ms); return realTimeout(ms) }
+  t.after(() => { Date.now = realNow; AbortSignal.timeout = realTimeout })
+  const realFetch = globalThis.fetch
+  globalThis.fetch = mockFetch(async () => {
+    offset += 44_900 // 第一个账号完成时总预算只剩 100ms
+    return { ok: true, status: 200, text: async () => JSON.stringify({ data: { total_tokens: "5", used_tokens: "0", avail_tokens: "5" } }) }
+  })
+  t.after(() => { globalThis.fetch = realFetch })
+  const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
+  await plugin.tool.marvis_quota.execute({}, { directory: dir })
+  assert.equal(timeouts[0], 15_000, "首账号拿满 15s")
+  assert.equal(timeouts[1], 100, "第二账号只拿剩余 100ms，不再拿满 15s")
+})
+
+test("marvis_quota：预算钳制导致的超时进 pending，不误报账号 timeout（B1b）", async (t) => {
+  const dir = tmpDir("quota-clamp-timeout")
+  writeAuth(dir, {
+    "marvis#a": { accountId: "A", access: "TOKEN-a", metadata: { openid: "openidA" } },
+    "marvis#b": { accountId: "B", access: "TOKEN-b", metadata: { openid: "openidB" } },
+  })
+  const realNow = Date.now
+  const base = realNow()
+  let offset = 0
+  Date.now = () => base + offset
+  t.after(() => { Date.now = realNow })
+  const realFetch = globalThis.fetch
+  let n = 0
+  globalThis.fetch = mockFetch(async () => {
+    n += 1
+    if (n === 1) {
+      offset += 44_900 // 只剩 100ms 给第二个账号
+      return { ok: true, status: 200, text: async () => JSON.stringify({ data: { total_tokens: "5", used_tokens: "0", avail_tokens: "5" } }) }
+    }
+    throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" })
+  })
+  t.after(() => { globalThis.fetch = realFetch })
+  const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
+  const out = await plugin.tool.marvis_quota.execute({}, { directory: dir })
+  assert.equal(out.count, 1, "只返回真正测到的账号")
+  assert.equal(out.timedOut, true)
+  assert.deepEqual(out.pending, ["B"], "预算不足的账号进 pending")
+  assert.equal(out.accounts.some((a) => a.displayName === "B"), false, "不得把 B 记成账号 timeout")
+})
+
+test("marvis_risk_status：half-open 全局桶不再误报 consensus.tripped（B4b）", async () => {
+  const dir = tmpDir("risk-consensus-half")
+  const now = Date.now()
+  writeRisk(dir, {
+    breaker: {
+      version: 2,
+      accounts: {
+        "*": {
+          consecutiveOpens: 0,
+          openedAt: now - 31 * 60_000,
+          failures: 1,
+          reason: "cross-account",
+          events: [{ at: now - 31 * 60_000, type: "cross-account", cooldownMs: 871005 }],
+        },
+      },
+    },
+  })
+  const plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir })
+  const out = await plugin.tool.marvis_risk_status.execute({}, {})
+  const glob = out.breaker.buckets.find((b) => b.bucket === "*")
+  assert.equal(glob.state, "half-open")
+  assert.equal(glob.retryAfterMs, 0)
+  assert.equal(out.breaker.consensus.tripped, false, "冷却已到期、breaker 正在放行，不能报 tripped")
+  assert.equal(out.breaker.consensus.globalRetryAfterMs, 0)
+})
+
+test("marvis_risk_status：retryAfterMs 用落盘事件 cooldownMs，不吃 ±10% jitter（B4c）", async () => {
+  const dir = tmpDir("risk-jitter")
+  const now = Date.now()
+  writeRisk(dir, {
+    breaker: {
+      version: 2,
+      accounts: {
+        a: {
+          consecutiveOpens: 2,
+          openedAt: now - 31 * 60_000,
+          failures: 5,
+          events: [{ at: now - 31 * 60_000, type: "open", cooldownMs: 3909293 }],
+        },
+      },
+    },
+  })
+  const plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir })
+  const out = await plugin.tool.marvis_risk_status.execute({}, {})
+  const b = out.breaker.buckets[0]
+  assert.equal(b.state, "open")
+  assert.equal(b.cooldownMs, 3909293, "实际冷却取自开闸事件，不是公式基数")
+  assert.ok(Math.abs(b.retryAfterMs - (3909293 - 31 * 60_000)) < 2_000, `retryAfterMs 应约 2005354，实际 ${b.retryAfterMs}`)
+})
+
+test("marvis_risk_status：带空白的 mode 与 openclaw.mjs 一样归一到 auto（B3b）", async () => {
+  const dir = tmpDir("risk-mode-space")
+  writeRisk(dir, { openclaw: { mode: " relay " } })
+  const saved = process.env.MARVIS_WS_MODE
+  delete process.env.MARVIS_WS_MODE
+  try {
+    const plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir })
+    const out = await plugin.tool.marvis_risk_status.execute({}, {})
+    assert.equal(out.transport.mode, "auto", "openclaw.mjs 不 trim，空白 mode 归一为 auto")
+    assert.equal(out.transport.fileMode, " relay ")
+  } finally {
+    if (saved === undefined) delete process.env.MARVIS_WS_MODE
+    else process.env.MARVIS_WS_MODE = saved
+  }
+})
+
+test("marvis_quota：本地超时分类为 timeout，不与宿主取消混淆", async () => {
+  const dir = tmpDir("quota-timeout-code")
+  writeAuth(dir, { "marvis#a": { accountId: "A", access: "TOKEN-a", metadata: { openid: "openidA" } } })
+  const realFetch = globalThis.fetch
+  globalThis.fetch = mockFetch(async () => {
+    throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" })
+  })
+  try {
+    const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
+    const out = await plugin.tool.marvis_quota.execute({}, { directory: dir })
+    assert.equal(out.accounts[0].code, "timeout")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("marvis_probe：model 值跨 chunk 分裂仍取到完整 served（B2）", async () => {
+  const dir = tmpDir("probe-split")
+  writeProbeAuth(dir)
+  const full = "some-random-snapshot"
+  const cut = 8
+  const text = `data: ${JSON.stringify({ model: full, choices: [] })}\n\n`
+  const idx = text.indexOf(full) + cut
+  const chunks = [new TextEncoder().encode(text.slice(0, idx)), new TextEncoder().encode(text.slice(idx))]
+  let i = 0
+  const fetchImpl = mockFetch(async () => ({
+    ok: true, status: 200,
+    body: { getReader: () => ({ read: async () => (i < chunks.length ? { done: false, value: chunks[i++] } : { done: true }), cancel: async () => {} }) },
+    text: async () => "",
+  }))
+  const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT, fetch: fetchImpl })
+  const out = await plugin.tool.marvis_probe.execute({ model: "totally-unknown-slot", acknowledge: true }, { directory: dir })
+  assert.equal(out.served, full, "跨 chunk 分裂不得 served=null")
+  assert.equal(out.ok, null)
+})
+
+test("marvis_probe：指定账号无匹配 → 400，绝不静默用第一个账号发请求（B5）", async () => {
+  const dir = tmpDir("probe-no-match")
+  writeProbeAuth(dir)
+  const fetchImpl = mockFetch(async () => streamResponse("x"))
+  const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT, fetch: fetchImpl })
+  await assert.rejects(
+    () => plugin.tool.marvis_probe.execute({ model: "main-auto", account: "完全不存在的账号", acknowledge: true }, { directory: dir }),
+    (err) => err.status === 400,
+  )
+  assert.equal(fetchImpl.calls.length, 0, "无匹配账号不得发真实请求")
+})
+
+test("marvis_risk_status：account 作用域无 reason 全局残留自愈为 closed（B4）", async () => {
+  const dir = tmpDir("risk-stale")
+  const saved = process.env.MARVIS_RISK_SCOPE
+  delete process.env.MARVIS_RISK_SCOPE
+  try {
+    writeRisk(dir, { breaker: { version: 2, accounts: { "*": { openedAt: Date.now() - 1000, failures: 9, consecutiveOpens: 0 } } } })
+    const plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir })
+    const out = await plugin.tool.marvis_risk_status.execute({}, {})
+    const glob = out.breaker.buckets.find((b) => b.bucket === "*")
+    assert.equal(glob.state, "closed")
+    assert.equal(glob.stale, true)
+    assert.equal(glob.retryAfterMs, 0)
+    assert.equal(out.breaker.anyOpen, false)
+  } finally {
+    if (saved === undefined) delete process.env.MARVIS_RISK_SCOPE
+    else process.env.MARVIS_RISK_SCOPE = saved
+  }
+})
+
+test("marvis_risk_status：relayUrl 全链优先级 + 第3段用 MARVIS_NATIVE_DIR（B3）", async () => {
+  const dir = tmpDir("risk-relay-prio")
+  const envDir = tmpDir("risk-native-env")
+  const fakeRoot = tmpDir("risk-relay-root")
+  writeRisk(dir, { openclaw: { mode: "relay", url: "ws://file-url/", relayUrl: "ws://relay-url/" } })
+  writeRisk(envDir, { openclaw: { mode: "off" } })
+  const saved = { ws: process.env.MARVIS_WS_URL, local: process.env.MARVIS_LOCAL_WS, native: process.env.MARVIS_NATIVE_DIR }
+  try {
+    process.env.MARVIS_WS_URL = "ws://env-url/"
+    let plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir, marvisDir: fakeRoot })
+    let out = await plugin.tool.marvis_risk_status.execute({}, {})
+    assert.equal(out.transport.relayUrl, "ws://env-url/", "env MARVIS_WS_URL 最高")
+    delete process.env.MARVIS_WS_URL
+    plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir, marvisDir: fakeRoot })
+    out = await plugin.tool.marvis_risk_status.execute({}, {})
+    assert.equal(out.transport.relayUrl, "ws://file-url/", "其次 cfg.url")
+    process.env.MARVIS_LOCAL_WS = "ws://local-ws/"
+    writeRisk(dir, { openclaw: { mode: "relay", relayUrl: "ws://relay-url/" } })
+    plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir, marvisDir: fakeRoot })
+    out = await plugin.tool.marvis_risk_status.execute({}, {})
+    assert.equal(out.transport.relayUrl, "ws://local-ws/", "再次 env MARVIS_LOCAL_WS")
+    delete process.env.MARVIS_LOCAL_WS
+    // 第 3 段：options.nativeDir 优先；无 options 时 env MARVIS_NATIVE_DIR 压过 stableDir（fakeRoot 无 native）
+    process.env.MARVIS_NATIVE_DIR = envDir
+    plugin = await entry.MarvisToolsPlugin({}, { nativeDir: envDir, marvisDir: fakeRoot })
+    out = await plugin.tool.marvis_risk_status.execute({}, {})
+    assert.equal(out.transport.mode, "off", "第3段读 MARVIS_NATIVE_DIR/openclaw.json")
+    assert.ok(String(out.transport.configFile).includes(envDir))
+  } finally {
+    for (const [k, v] of [["MARVIS_WS_URL", saved.ws], ["MARVIS_LOCAL_WS", saved.local], ["MARVIS_NATIVE_DIR", saved.native]]) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+})
+
+test("marvis_risk_status：timing 多块尾倒读不切断中文 UTF-8（B6）", async () => {
+  const dir = tmpDir("risk-utf8-tail")
+  const now = Date.now()
+  const lines = Array.from({ length: 2000 }, (_, k) => JSON.stringify({
+    t: new Date(now - (2000 - k) * 1000).toISOString(),
+    model: "main-auto", status: 500, total_ms: k, ttfb_ms: k, err_type: "中文错误",
+  }))
+  writeRisk(dir, { timingLines: lines })
+  const plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir })
+  const out = await plugin.tool.marvis_risk_status.execute({ limit: 200 }, {})
+  assert.equal(out.timing.sampled, 200)
+  assert.equal(out.timing.byType["中文错误"], 200, "跨 64KB 块的多字节字符不得变 U+FFFD")
+  assert.ok(!JSON.stringify(out).includes("\uFFFD"), "返回值无乱码替换符")
 })

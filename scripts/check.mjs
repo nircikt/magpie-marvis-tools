@@ -53,6 +53,7 @@ for (const n of names) {
 }
 ok("probe acknowledge const:true", tools.marvis_probe?.args?.properties?.acknowledge?.const === true)
 ok("risk limit 1..200", tools.marvis_risk_status?.args?.properties?.limit?.minimum === 1 && tools.marvis_risk_status?.args?.properties?.limit?.maximum === 200)
+ok("工厂返回仅 tool 键（纯 tools 插件）", Object.keys(plugin ?? {}).every((k) => k === "tool"))
 
 // ── ③ 源码卫生：无本机绝对路径 / 无真 token ────────────────────────────────
 function walk(dir) {
@@ -66,8 +67,9 @@ function walk(dir) {
   return out
 }
 const files = walk(ROOT).filter((p) => !p.includes(`${join(ROOT, "scripts")}`))
-const localPathRe = /[A-Za-z]:\\Users\\|\/Users\/[a-z]|C:\\\\DSH/i
-const tokenRe = /\b(?:sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._\-]{30,})/
+// 0.1.2：同时抓单反斜杠（C:\Users / D:\DSH）、JSON 转义双反斜杠（C:\\Users）与正斜杠（C:/Users）
+const localPathRe = /[A-Za-z]:[\\/]{1,2}(?:Users|DSH)|\/Users\/[a-z]/i
+const tokenRe = /\b(?:sk-[A-Za-z0-9]{20,}|mv_[A-Za-z0-9._-]{20,}|Bearer\s+[A-Za-z0-9._\-]{30,})/
 let dirty = []
 for (const f of files) {
   const text = readFileSync(f, "utf8")

@@ -4,15 +4,15 @@ Marvis 生态的**只读诊断工具**插件（magpie tools 插件，契约 §P5
 独立 `package.json`，**不注册任何 provider / auth / chat.headers / hooks / middleware / gateway**，
 因此对聊天请求热路径零影响；工具只在被调用时惰性运行。
 
-当前版本 **0.1.1**（2026-12-10 审计修复，实测兼容 magpie-marvis 0.9.27/0.9.28）。
+当前版本 **0.1.2**（2026-12-10 二次自检修复，实测兼容 magpie-marvis 0.9.28/0.9.29）。
 
 ## 三个工具
 
 | 工具（源码短名） | 网络 | 作用 |
 |---|---|---|
-| `marvis_quota` | 读上游 `/v3/marvis_get_wallet` | 各账号令牌钱包 `{displayName, avail, total, frozen}`；令牌不进返回值/日志。0.1.1：总预算 45s，超出返回部分结果 + `{timedOut, pending}`；错误项带 `code`（`http_401`/`net_*`/`aborted`/`no_data`） |
-| `marvis_risk_status` | **零网络** | 熔断器各桶状态与退避、**跨账号共因闸 consensus（n/windowMs/tripped）**、WS 传输模式（openclaw.json **4 段优先级**解析）与 WS-only 预分流、节奏闸参数（env 推导值，非实时时间轴）、`timing.jsonl` 最近 N 条 p50/p95/错误分布（**文件尾倒读**，不足补读滚动档 `.1`） |
-| `marvis_probe` | **一次真实上游请求** | 对指定模型名做 served-model 直连探针；`acknowledge:true` 必填；WS-only 槽不发直连、返回 relay 探针说明。0.1.1：**未知槽 `ok=null`**（不再把任意快照静默判 ✓）；非 200 响应体脱敏 |
+| `marvis_quota` | 读上游 `/v3/marvis_get_wallet` | 各账号令牌钱包 `{displayName, avail, total, frozen}`；令牌不进返回值/日志。总预算 45s，超出返回部分结果 + `{timedOut, pending}`；错误项带 `code`（`http_401`/`net_*`/`aborted`/`timeout`/`no_data`）。0.1.2：每账号超时按剩余预算钳制，预算不足导致的超时进 `pending`，不误报账号 timeout |
+| `marvis_risk_status` | **零网络** | 熔断器各桶状态与退避（含 account 作用域全局桶残留自愈；`retryAfterMs` 取落盘事件的真实 cooldown，不吃 ±10% jitter）、**跨账号共因闸 consensus（n/windowMs/tripped）**（half-open 不算 tripped）、WS 传输模式（openclaw.json **4 段优先级**解析，relayUrl 全链优先级）与 WS-only 预分流、节奏闸参数（env 推导值，非实时时间轴）、`timing.jsonl` 最近 N 条 p50/p95/错误分布（**文件尾倒读**，跨 64KB 块多字节 UTF-8 安全，不足补读滚动档 `.1`） |
+| `marvis_probe` | **一次真实上游请求** | 对指定模型名做 served-model 直连探针；`acknowledge:true` 必填；WS-only 槽不发直连、返回 relay 探针说明。未知槽 `ok=null`；model 值跨 chunk 分裂仍取完整 served；指定账号无匹配直接 400（不静默用第一个账号）；非 200 响应体脱敏 |
 
 工具名由宿主自动加前缀（`magpie-<id>_` / `<plugin>_` 随版本），源码只写短名。
 
@@ -62,14 +62,14 @@ magpie-marvis-tools/
 ## 运行测试与自检（全离线）
 
 ```powershell
-& 'D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe' `
-  --test --test-force-exit tests/tools-behavior.test.mjs
-& 'D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe' `
-  scripts/check.mjs
+# $NODE = '<DSH_HOME>\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe'
+& $NODE --test --test-force-exit tests/tools-behavior.test.mjs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $NODE scripts/check.mjs
 ```
 
 测试全程 mock `fetch`、用 `mkdtemp` 造状态文件，绝不发真实上游请求。
-0.1.1 实测：25 测试全过、check 31 项全过。
+0.1.2 实测：36 测试全过、check 32 项全过（0.1.1 基线 25 测试 / 31 项）。
 
 ## 安装（由主会话执行）
 

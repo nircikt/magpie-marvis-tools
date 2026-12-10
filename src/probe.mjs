@@ -40,9 +40,9 @@ async function servedModel(fetchImpl, url, headers, slot, signal) {
       const { done, value } = await reader.read()
       if (done) break
       text += decoder.decode(value, { stream: true })
-      // 0.1.1：要求值以引号起（`"model":"`），避免被 `"model_name"` 之类前缀提前命中、
-      // 在半截 JSON 上取消导致 served=null 白耗一次真实请求。
-      if (/"model"\s*:\s*"/.test(text)) break
+      // 0.1.2：必须等到**完整值 + 闭引号**才取消。只匹配开引号会在 TCP/TLS 分片
+      // 恰好切断 model 值时提前 break，提取失败 served=null，白耗一次真实请求。
+      if (/"model"\s*:\s*"[^"]+"/.test(text)) break
     }
   } finally {
     await reader?.cancel().catch(() => {})
@@ -102,10 +102,11 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
     throw Object.assign(new Error(`没有找到可用的 marvis 账号：${file}。先登录一个 Marvis 账号。`), { status: 400 })
   }
   const picked = filterAccounts(list, args.account)
-  const chosen = picked[0] ?? list[0]
-  if (!chosen) {
+  // 0.1.2：指定账号无匹配必须报错，绝不静默改用第一个账号发真实请求（与 quota 同口径）
+  if (picked.length === 0) {
     throw Object.assign(new Error(`没有匹配「${args.account}」的 marvis 账号。`), { status: 400 })
   }
+  const chosen = picked[0]
 
   const { llmHeaders } = await marvisModule("src/marvis/protocol.mjs", options, ["llmHeaders"])
   const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
