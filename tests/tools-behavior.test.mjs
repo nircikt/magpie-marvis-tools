@@ -241,7 +241,7 @@ test("marvis_risk_status：熔断桶状态/退避 + 模式/preskip + 节奏 + ti
   assert.equal(out.transport.wsOnlyPreskip, true, "默认开启 WS-only 预分流")
   assert.deepEqual(out.transport.wsOnlySlots, ["claude-sonnet-4-6", "claude-opus-4-6", "gpt-5.4"])
 
-  assert.deepEqual(out.pacing, { minMs: 800, jitterMs: 400, idleMs: 1600, scope: "account" })
+  assert.deepEqual(out.pacing, { minMs: 800, jitterMs: 400, idleMs: 1600, scope: "global" })
 
   assert.equal(out.timing.sampled, 50, "只取最近 50 条")
   assert.equal(out.timing.p50_total_ms, 35, "最近 50 条 total 11..60 的 p50")

@@ -136,12 +136,13 @@ function transportStatus(dir) {
   }
 }
 
-/** 节奏闸参数（照抄 pacing.mjs 默认值；只读 env，不读进程单例的实时时间轴） */
+/** 节奏闸参数（默认值跟 pacing.mjs 走：若 marvis 源码可解析则直接调它的 pacingScope()，
+ *  否则用 0.9.26 起的默认 global；只读 env，不读进程单例的实时时间轴） */
 function pacingParams() {
   const minMs = numEnv("MARVIS_MIN_REQUEST_INTERVAL_MS", 800)
   const jitterMs = numEnv("MARVIS_REQUEST_JITTER_MS", 400)
   const idleMs = numEnv("MARVIS_PACING_IDLE_MS", minMs * 2)
-  const scope = String(process.env.MARVIS_PACING_SCOPE ?? "").trim().toLowerCase() === "global" ? "global" : "account"
+  const scope = String(process.env.MARVIS_PACING_SCOPE ?? "").trim().toLowerCase() === "account" ? "account" : "global"
   return { minMs, jitterMs, idleMs, scope }
 }
 
