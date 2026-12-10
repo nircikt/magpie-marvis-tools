@@ -31,7 +31,7 @@ async function servedModel(fetchImpl, url, headers, slot, signal) {
     body: JSON.stringify({ model: slot, stream: true, max_tokens: 8, messages: [{ role: "user", content: "hi" }] }),
     signal,
   })
-  if (!res.ok) return { status: res.status, served: null, error: (await res.text()).slice(0, 160) }
+  if (!res.ok) return { status: res.status, served: null, error: sanitizeProbeError(await res.text()) }
   const reader = res.body?.getReader()
   const decoder = new TextDecoder()
   let text = ""
@@ -40,13 +40,23 @@ async function servedModel(fetchImpl, url, headers, slot, signal) {
       const { done, value } = await reader.read()
       if (done) break
       text += decoder.decode(value, { stream: true })
-      if (/"model"\s*:/.test(text)) break
+      // 0.1.1：要求值以引号起（`"model":"`），避免被 `"model_name"` 之类前缀提前命中、
+      // 在半截 JSON 上取消导致 served=null 白耗一次真实请求。
+      if (/"model"\s*:\s*"/.test(text)) break
     }
   } finally {
     await reader?.cancel().catch(() => {})
   }
   const served = (/"model"\s*:\s*"([^"]+)"/.exec(text) ?? [])[1] ?? null
   return { status: res.status, served, error: null }
+}
+
+/** 非 200 响应体可能回显请求头/openid（某些网关会 echo）：截 160 字后再脱敏一道。 */
+function sanitizeProbeError(raw) {
+  return String(raw ?? "")
+    .slice(0, 160)
+    .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [已脱敏]")
+    .replace(/[A-Za-z0-9_\-]{20,}/g, "[已脱敏]")
 }
 
 /**
@@ -67,7 +77,7 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
   }
 
   const { BASE_V1, DISPLAY_BY_SLOT, expectedServedModel, canonicalModelId, isWsOnlySlot } =
-    await marvisModule("src/context.mjs", options)
+    await marvisModule("src/context.mjs", options, ["BASE_V1", "DISPLAY_BY_SLOT", "expectedServedModel", "canonicalModelId", "isWsOnlySlot"])
   const slot = canonicalModelId(model)
 
   // WS-only 槽：直连必败，不发请求，返回 relay 探针说明
@@ -97,10 +107,14 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
     throw Object.assign(new Error(`没有匹配「${args.account}」的 marvis 账号。`), { status: 400 })
   }
 
-  const { llmHeaders } = await marvisModule("src/marvis/protocol.mjs", options)
+  const { llmHeaders } = await marvisModule("src/marvis/protocol.mjs", options, ["llmHeaders"])
   const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
   const headers = await llmHeaders(chosen.acct, { model: slot, scene: "agent_chat", agentTag: "main" })
-  const declared = slot in DISPLAY_BY_SLOT ? expectedServedModel(slot) : null
+  // 0.1.1：只有 TABLE 里的已知槽才有声明值可比。未知槽（canonicalModelId 原样返回、
+  // 不在 DISPLAY_BY_SLOT）declared=null，此时 ok 必须是 null（无从判定），
+  // 绝不能退化成「有 served 就算 ok=true」——那会把上游任意快照静默判成 ✓。
+  const known = slot in DISPLAY_BY_SLOT
+  const declared = known ? expectedServedModel(slot) : null
 
   let r
   try {
@@ -108,7 +122,7 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
   } catch (err) {
     r = { status: 0, served: null, error: String(err?.message ?? err).slice(0, 200) }
   }
-  const ok = declared === null ? Boolean(r.served) : Boolean(r.served) && r.served === declared
+  const ok = declared === null ? null : Boolean(r.served) && r.served === declared
   return {
     model,
     slot,
@@ -119,6 +133,9 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
     status: r.status,
     ok,
     error: r.error,
+    ...(declared === null && r.served
+      ? { note: `「${slot}」不在已知槽位表里，没有声明值可比对（ok=null）。served=${r.served} 仅供参考；要探已知槽请用 main-auto / deepseek-v4-pro-external 等注册表槽位名。` }
+      : {}),
     ...(declared !== null && !ok && r.served
       ? { note: `这个号被路由到了别的快照：${r.served}（不是声明里的 ${declared}）。要拿回声明模型，改用防降级槽位 deepseek-v4-pro-external。` }
       : {}),

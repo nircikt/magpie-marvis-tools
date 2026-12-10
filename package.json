@@ -1,6 +1,6 @@
 {
   "name": "magpie-marvis-tools",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Read-only diagnostics tools for the Marvis ecosystem: per-account token wallet (marvis_quota), offline risk/pacing/timing status (marvis_risk_status), and an on-demand served-model probe (marvis_probe). Companion to magpie-marvis; never touches the chat request hot path.",
   "type": "module",
   "main": "./index.mjs",
@@ -8,6 +8,7 @@
   "files": [
     "index.mjs",
     "src",
+    "scripts",
     "tests",
     "README.md"
   ],
@@ -23,9 +24,11 @@
     "node": "^22.19.0 || >=24.0.0"
   },
   "magpie": {
-    "name": "Marvis Tools"
+    "name": "Marvis Tools",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTIiIGZpbGw9IiMxYTczZTgiLz48cGF0aCBkPSJNMTQgNDQgMjQgMjAgMzIgMzYgNDAgMjAgNTAgNDQiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSI1IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz48L3N2Zz4="
   },
   "scripts": {
-    "test": "node --test --test-force-exit"
+    "test": "node --test --test-force-exit",
+    "check": "node scripts/check.mjs"
   }
 }

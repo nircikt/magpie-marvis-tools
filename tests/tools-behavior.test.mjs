@@ -371,23 +371,23 @@ test("marvis_probe：ctx.abort 透传 —— 已取消的 signal 会传给 fetch
   assert.match(String(out.error ?? ""), /abort/i)
 })
 
-test("marvis_quota：ctx.abort 透传 —— 已取消的 signal 会传给 directFetch", async () => {
+test("marvis_quota：ctx.abort 已取消 → 零请求 + timedOut/pending（0.1.1 预算语义）", async () => {
   const dir = tmpDir("quota-abort")
   writeAuth(dir, { "marvis#q": { accountId: "Q", access: "TOKEN-q", metadata: { openid: "openidQ" } } })
-  let seenSignal = null
+  let calls = 0
   const realFetch = globalThis.fetch
-  globalThis.fetch = async (url, init) => {
-    seenSignal = init?.signal
-    throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" })
+  globalThis.fetch = async () => {
+    calls += 1
+    return { ok: true, status: 200, text: async () => "{}" }
   }
   try {
     const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
     const ctrl = new AbortController()
     ctrl.abort()
     const out = await plugin.tool.marvis_quota.execute({}, { directory: dir, abort: ctrl.signal })
-    assert.ok(seenSignal, "wallet fetch 收到 signal")
-    assert.equal(seenSignal.aborted, true)
-    assert.ok(out.accounts[0].error, "取消记为错误，不崩")
+    assert.equal(calls, 0, "已取消的信号：不再白耗上游请求")
+    assert.equal(out.timedOut, true)
+    assert.deepEqual(out.pending, ["Q"])
   } finally {
     globalThis.fetch = realFetch
   }
@@ -397,4 +397,190 @@ test("maskId：短串原样、长串首4尾4", () => {
   assert.equal(maskId("abc"), "abc")
   assert.equal(maskId("openidABCDEFGH"), "open…EFGH")
   assert.equal(maskId("0123456789abcdef"), "0123…cdef")
+})
+
+// ───────────────────────── ⑤ 0.1.1 回归（审计修复项）────────────────────���────
+test("accounts：{type:api,key} 形状可读且 key 优先于残留 access（M2）", async () => {
+  const dir = tmpDir("auth-keyshape")
+  writeAuth(dir, {
+    "marvis#new": { type: "api", key: "TOKEN-new", refresh: "r1", accountId: "New", metadata: { openid: "openidNEW0123456789", guid: "g1", loginType: "2" } },
+    "marvis#both": { type: "api", key: "TOKEN-current", access: "TOKEN-stale", accountId: "Both", metadata: { openid: "openidBOTH012345678", guid: "g2" } },
+    "marvis#old": { access: "TOKEN-old", accountId: "Old", metadata: { openid: "openidOLD0123456789", guid: "g3" } },
+  })
+  const realFetch = globalThis.fetch
+  const seenTokens = []
+  globalThis.fetch = mockFetch(async (url, init) => {
+    // businessHeaders 会把令牌放进签名头；这里只验证请求数与返回形状
+    seenTokens.push(String(init?.headers?.["Ual-Access-Token"] ?? init?.headers?.["ual-access-token"] ?? ""))
+    return { ok: true, status: 200, text: async () => JSON.stringify({ data: { total_tokens: "10", used_tokens: "1", avail_tokens: "9" } }) }
+  })
+  try {
+    const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
+    const out = await plugin.tool.marvis_quota.execute({}, { directory: dir })
+    assert.equal(out.count, 3, "api 形状 / 新旧并存 / 老 access 三种账号都要读到")
+    const dump = JSON.stringify(out)
+    assert.ok(!dump.includes("TOKEN-"), "任何令牌都不进返回值")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+  // 直接验读序：key 优先
+  const { readMarvisAccounts } = await import("../src/accounts.mjs")
+  const { list } = readMarvisAccounts(dir)
+  const both = list.find((a) => a.displayName === "Both")
+  assert.equal(both.acct.accessToken, "TOKEN-current", "新旧并存必须取 key（现行令牌），不取残留 access")
+  assert.equal(both.credShape, "api")
+  assert.equal(both.hasRefresh, false)
+  const nw = list.find((a) => a.displayName === "New")
+  assert.equal(nw.hasRefresh, true)
+})
+
+test("marvis_probe：未知槽 declared=null 时 ok=null（绝不把任意快照判成 ✓）（M1）", async () => {
+  const dir = tmpDir("probe-unknown")
+  writeProbeAuth(dir)
+  const fetchImpl = mockFetch(async () => streamResponse("some-random-snapshot"))
+  const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT, fetch: fetchImpl })
+  const out = await plugin.tool.marvis_probe.execute({ model: "totally-unknown-slot", acknowledge: true }, { directory: dir })
+  assert.equal(out.declared, null, "未知槽没有声明值")
+  assert.equal(out.ok, null, "无从判定 → ok=null，不是 true")
+  assert.equal(out.served, "some-random-snapshot")
+  assert.ok(String(out.note ?? "").includes("没有声明值可比对"))
+})
+
+test("marvis_probe：非 200 响应体回显敏感串时脱敏（L2）", async () => {
+  const dir = tmpDir("probe-sanitize")
+  writeProbeAuth(dir)
+  const fetchImpl = mockFetch(async () => ({
+    ok: false,
+    status: 403,
+    text: async () => `denied: Bearer abcdef0123456789abcdef0123456789 and openid SUPERSECRETOPENID1234567890`,
+    body: null,
+  }))
+  const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT, fetch: fetchImpl })
+  const out = await plugin.tool.marvis_probe.execute({ model: "main-auto", acknowledge: true }, { directory: dir })
+  assert.equal(out.status, 403)
+  assert.ok(!String(out.error ?? "").includes("abcdef0123456789abcdef0123456789"), "Bearer 令牌脱敏")
+  assert.ok(!String(out.error ?? "").includes("SUPERSECRETOPENID1234567890"), "长 openid 脱敏")
+})
+
+test("marvis_risk_status：events[] 只给条数不透传 + consensus 段表达共因闸（效率点6/M3）", async () => {
+  const dir = tmpDir("risk-events")
+  const now = Date.now()
+  writeRisk(dir, {
+    breaker: {
+      version: 2,
+      accounts: {
+        "*": { consecutiveOpens: 0, openedAt: now - 1000, failures: 9, reason: "cross-account", label: "跨账号共因", events: Array.from({ length: 50 }, (_, i) => ({ at: now - i, type: "open", cooldownMs: 1000 })) },
+        acctA: { consecutiveOpens: 0, openedAt: 0, failures: 2, events: [{ at: now, type: "open", cooldownMs: 1 }] },
+      },
+    },
+  })
+  const plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir })
+  const out = await plugin.tool.marvis_risk_status.execute({}, {})
+  const dump = JSON.stringify(out)
+  assert.ok(!dump.includes('"cooldownMs"'), "events 数组本体不得进返回值")
+  const glob = out.breaker.buckets.find((b) => b.bucket === "*")
+  assert.equal(glob.eventsCount, 50, "events 只给条数")
+  assert.equal(out.breaker.consensus.n, 3, "默认 consensus=3（0.9.26）")
+  assert.equal(out.breaker.consensus.enabled, true)
+  assert.equal(out.breaker.consensus.tripped, true, "全局桶 open 且带 reason = 共因闸已 trip")
+  assert.ok(out.breaker.consensus.globalRetryAfterMs > 0)
+})
+
+test("marvis_risk_status：openclaw.json 4 段优先级（marvis native 段压过 stableDir）（M7）", async () => {
+  const dir = tmpDir("risk-openclaw")
+  writeRisk(dir, { openclaw: { mode: "off", relayUrl: "ws://127.0.0.1:10123/" } })
+  // marvis 根的 native/openclaw.json 优先级更高：造一个临时 marvis 根
+  const fakeRoot = tmpDir("fake-marvis-root")
+  mkdirSync(join(fakeRoot, "native"), { recursive: true })
+  writeFileSync(join(fakeRoot, "native", "openclaw.json"), JSON.stringify({ mode: "relay", relayUrl: "ws://127.0.0.1:9999/" }), "utf8")
+  const plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir, marvisDir: fakeRoot })
+  const out = await plugin.tool.marvis_risk_status.execute({}, {})
+  assert.equal(out.transport.mode, "relay", "marvis native 段（relay）压过 stableDir 段（off）")
+  assert.equal(out.transport.relayUrl, "ws://127.0.0.1:9999/")
+  assert.ok(String(out.transport.configFile).includes("native"), "configFile 指明实际命中段")
+})
+
+test("marvis_risk_status：timing 滚动档补读（刚滚动过 sampled 不再偏少）", async () => {
+  const dir = tmpDir("risk-rotate")
+  const now = Date.now()
+  const line = (i) => JSON.stringify({ t: new Date(now - i * 1000).toISOString(), model: "main-auto", status: 200, total_ms: i, ttfb_ms: i, err_type: "" })
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, "timing.jsonl"), [line(1), line(2)].join("\n") + "\n", "utf8")
+  writeFileSync(join(dir, "timing.jsonl.1"), Array.from({ length: 40 }, (_, k) => line(k + 3)).join("\n") + "\n", "utf8")
+  const plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir })
+  const out = await plugin.tool.marvis_risk_status.execute({ limit: 30 }, {})
+  assert.equal(out.timing.sampled, 30, "主档 2 条 + 滚动档补 28 条")
+})
+
+test("marvis_risk_status：ctx.abort 已取消 → 400 + code:cancelled", async () => {
+  const plugin = await entry.MarvisToolsPlugin({}, {})
+  const ctrl = new AbortController()
+  ctrl.abort()
+  await assert.rejects(
+    () => plugin.tool.marvis_risk_status.execute({}, { abort: ctrl.signal }),
+    (err) => err.status === 400 && err.code === "cancelled",
+  )
+})
+
+test("marvis_quota：错误分类 code（http_401 / net_* / aborted）", async () => {
+  const dir = tmpDir("quota-codes")
+  writeAuth(dir, {
+    "marvis#a": { accountId: "A", access: "TOKEN-a", metadata: { openid: "openidA" } },
+    "marvis#b": { accountId: "B", access: "TOKEN-b", metadata: { openid: "openidB" } },
+    "marvis#c": { accountId: "C", access: "TOKEN-c", metadata: { openid: "openidC" } },
+  })
+  const realFetch = globalThis.fetch
+  let n = 0
+  globalThis.fetch = mockFetch(async () => {
+    n += 1
+    if (n === 1) return { ok: false, status: 401, text: async () => "{}" }
+    if (n === 2) throw Object.assign(new Error("read ECONNRESET"), { name: "Error" })
+    throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" })
+  })
+  try {
+    const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
+    const out = await plugin.tool.marvis_quota.execute({}, { directory: dir })
+    const byName = Object.fromEntries(out.accounts.map((a) => [a.displayName, a]))
+    assert.equal(byName.A.code, "http_401")
+    assert.equal(byName.B.code, "net_econnreset")
+    assert.equal(byName.C.code, "aborted")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("marvis_quota：宿主 abort 中途触发 → 部分结果 + timedOut/pending（M4）", async () => {
+  const dir = tmpDir("quota-budget")
+  writeAuth(dir, {
+    "marvis#a": { accountId: "A", access: "TOKEN-a", metadata: { openid: "openidA" } },
+    "marvis#b": { accountId: "B", access: "TOKEN-b", metadata: { openid: "openidB" } },
+  })
+  const realFetch = globalThis.fetch
+  const ctrl = new AbortController()
+  let seenSignal = null
+  globalThis.fetch = mockFetch(async (url, init) => {
+    seenSignal = init?.signal
+    // 第一个账号成功后宿主取消
+    ctrl.abort()
+    return { ok: true, status: 200, text: async () => JSON.stringify({ data: { total_tokens: "5", used_tokens: "0", avail_tokens: "5" } }) }
+  })
+  try {
+    const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
+    const out = await plugin.tool.marvis_quota.execute({}, { directory: dir, abort: ctrl.signal })
+    assert.ok(seenSignal, "在飞请求的 fetch 收到合并 signal（abort 透传）")
+    assert.equal(seenSignal.aborted, true)
+    assert.equal(out.count, 1, "已采集的部分照常返回")
+    assert.equal(out.timedOut, true)
+    assert.deepEqual(out.pending, ["B"], "未采集账号进 pending，不误判成账号坏了")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("marvisModule：缺导出 → 501 + requiredExports 清单（M5）", async () => {
+  const { marvisModule } = await import("../src/marvis-src.mjs")
+  await assert.rejects(
+    () => marvisModule("src/context.mjs", { marvisDir: MARVIS_ROOT }, ["BASE", "definitelyNotAnExport"]),
+    (err) => err.status === 501 && Array.isArray(err.requiredExports) && err.requiredExports.includes("definitelyNotAnExport"),
+  )
 })

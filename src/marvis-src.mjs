@@ -31,8 +31,10 @@ export function resolveMarvisRoot(options = {}) {
   return root
 }
 
-/** 惰性 import magpie-marvis 的某个模块（相对它根目录的路径，如 src/marvis/protocol.mjs） */
-export async function marvisModule(relPath, options = {}) {
+/** 惰性 import magpie-marvis 的某个模块（相对它根目录的路径，如 src/marvis/protocol.mjs）。
+ *  0.1.1：可传 requiredExports 校验导出存在性——marvis 重构改名时给 501 + 缺失清单，
+ *  而不是让调用方拿到 undefined 后抛模糊的 TypeError。 */
+export async function marvisModule(relPath, options = {}, requiredExports = []) {
   const root = resolveMarvisRoot(options)
   const file = join(root, relPath)
   if (!existsSync(file)) {
@@ -45,5 +47,17 @@ export async function marvisModule(relPath, options = {}) {
       { status: 400 },
     )
   }
-  return import(pathToFileURL(file).href)
+  const mod = await import(pathToFileURL(file).href)
+  const missing = requiredExports.filter((name) => typeof mod[name] === "undefined")
+  if (missing.length > 0) {
+    throw Object.assign(
+      new Error(
+        `magpie-marvis 模块 ${relPath} 缺少必需导出：${missing.join(", ")}。` +
+          `可能是 marvis 版本重构改了导出名——请升级 magpie-marvis-tools 到兼容版本，` +
+          `或用 options.marvisDir 指到兼容的 magpie-marvis（本插件 0.1.1 实测兼容 0.9.27/0.9.28）。`,
+      ),
+      { status: 501, requiredExports: missing },
+    )
+  }
+  return mod
 }

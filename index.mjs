@@ -46,8 +46,9 @@ async function MarvisToolsPlugin(input = {}, options = {}) {
       marvis_risk_status: {
         name: "Marvis Risk Status",
         description:
-          "零网络读取本地状态：熔断器（breaker-state.json 各桶 open/half-open/closed 与退避）、" +
-          "WS 传输模式与 WS-only 预分流开关、节奏闸参数、timing.jsonl 最近 N 条的 p50/p95 与错误分布。" +
+          "零网络读取本地状态：熔断器（breaker-state.json 各桶 open/half-open/closed 与退避、跨账号共因闸 consensus 配置与是否已 trip）、" +
+          "WS 传输模式（按 openclaw.json 4 段优先级解析）与 WS-only 预分流开关、节奏闸参数（env 推导值，非进程实时时间轴）、" +
+          "timing.jsonl 最近 N 条的 p50/p95 与错误分布（文件尾倒读，不足补读滚动档）。" +
           "不发任何上游请求，只在调用时读文件。",
         args: {
           type: "object",

@@ -2,18 +2,25 @@
 //
 // 只读三类本地文件（与 magpie-marvis 同源同格式），不发任何网络请求：
 //   · <stableDir>/breaker-state.json  —— 熔断器持久化状态（v2 多桶 / v1 扁平兼容）
-//   · <stableDir>/openclaw.json       —— WS 传输模式（relay/off/auto）
-//   · <stableDir>/timing.jsonl        —— 每请求分段耗时（最近 N 条统计 p50/p95/错误）
+//   · openclaw.json                   —— WS 传输模式（relay/off/auto），按 openclaw.mjs
+//     的 4 段优先级解析：MARVIS_WS_CONFIG > <marvis根>/native/openclaw.json >
+//     <stableDir>/openclaw.json > <marvis根>/openclaw.json
+//   · <stableDir>/timing.jsonl        —— 每请求分段耗时（最近 N 条统计 p50/p95/错误）；
+//     0.1.1 改文件尾倒读（64KB 块），不足时补读滚动档 timing.jsonl.1
 // stableDir 解析与 breaker.mjs / localgateway.mjs 一致：
 //   options.nativeDir > env MARVIS_NATIVE_DIR > ~/.magpie-marvis-native（每次调用解析，不缓存）。
 //
 // 熔断退避 / WS-only 预分流 / 节奏参数的默认值照抄 breaker.mjs / context.mjs / pacing.mjs，
 // 但不 import 它们（避免 native SDK 与 globalThis 池的模块级副作用），保持本工具
 // 完全自包含、可用 mkdtemp 离线测试。
+//
+// ⚠ pacing 段是 **env 推导值**，不是进程内实时时间轴（不读 pacing 单例的 lastDispatchAt）；
+//   consensus 段表达 0.9.26 的跨账号共因闸配置与「全局桶是否已被共因闸 trip」。
 
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, openSync, readSync, closeSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { resolveMarvisRoot } from "./marvis-src.mjs"
 
 const DEFAULT_COOLDOWN_MS = 1_800_000
 const MAX_COOLDOWN_MS = 8 * 60 * 60 * 1_000
@@ -21,6 +28,9 @@ const CLOCK_SKEW_MS = 5 * 60 * 1_000
 const GLOBAL_BUCKET = "*"
 // WS-only 槽位（照抄 context.mjs WS_ONLY_SLOTS）：直连 HTTP 必 400 4130001，只走 WS relay
 const WS_ONLY_SLOTS = ["claude-sonnet-4-6", "claude-opus-4-6", "gpt-5.4"]
+// 共因闸默认值（照抄 breaker.mjs 0.9.26：DEFAULT_CONSENSUS=3，窗口 10 分钟）
+const DEFAULT_CONSENSUS = 3
+const DEFAULT_CONSENSUS_WINDOW_MS = 10 * 60 * 1_000
 
 function intEnv(name, fallback, { allowZero = false } = {}) {
   const raw = Number.parseInt(String(process.env[name] ?? ""), 10)
@@ -110,13 +120,34 @@ function breakerBuckets(state, nowMs) {
       openedAt,
       retryAfterMs,
       reason: typeof s.reason === "string" ? s.reason : "",
+      // 0.1.1：events[] 只给条数，绝不把整个事件环透传进返回值（真实文件里它是体积大头）
+      eventsCount: Array.isArray(s.events) ? s.events.length : 0,
     }
   })
 }
 
-/** WS 传输模式 + WS-only 预分流开关（照抄 openclaw.mjs / loader.mjs 语义） */
-function transportStatus(dir) {
-  const cfg = readJson(join(dir, "openclaw.json")) ?? {}
+/** WS 传输模式 + WS-only 预分流开关（照抄 openclaw.mjs / loader.mjs 语义）。
+ *  0.1.1：openclaw.json 按 openclaw.mjs fileConfig() 的 4 段优先级解析，
+ *  不再只读 stableDir 一段（否则 npm 侧 native/openclaw.json 生效时诊断失真）。 */
+function transportStatus(dir, options = {}) {
+  const marvisRoot = resolveMarvisRoot(options)
+  const candidates = [
+    process.env.MARVIS_WS_CONFIG,
+    join(marvisRoot, "native", "openclaw.json"),
+    join(dir, "openclaw.json"),
+    join(marvisRoot, "openclaw.json"),
+  ]
+  let cfg = {}
+  let configFile = ""
+  for (const p of candidates) {
+    if (!p || !existsSync(p)) continue
+    const j = readJson(p)
+    if (j && typeof j === "object") {
+      cfg = j
+      configFile = p
+      break
+    }
+  }
   const fileMode = String(cfg.mode ?? "").trim().toLowerCase()
   const envMode = String(process.env.MARVIS_WS_MODE ?? "").trim().toLowerCase()
   const raw = envMode || fileMode
@@ -126,6 +157,7 @@ function transportStatus(dir) {
   return {
     mode: normalized, // relay | off | auto
     fileMode,
+    configFile, // 0.1.1：实际命中的配置文件（4 段优先级里第一个存在的）
     envMode,
     override: Boolean(envMode && fileMode && envMode !== fileMode),
     relayUrl: String(cfg.relayUrl ?? process.env.MARVIS_WS_URL ?? "ws://127.0.0.1:10123/"),
@@ -154,7 +186,65 @@ function percentile(sortedAsc, q) {
   return sortedAsc[idx]
 }
 
-/** 读 timing.jsonl 最近 limit 条可解析记录，统计 p50/p95/错误分布 */
+/** 0.1.1：从文件尾按 64KB 块倒读最近 limit 条完整行（不再整读 949KB+ 只为末 N 行）。
+ *  返回时间正序的可解析记录数组；坏行/半行跳过。 */
+function tailRecords(file, limit) {
+  const out = []
+  if (!existsSync(file)) return out
+  let fd = null
+  try {
+    fd = openSync(file, "r")
+    const size = statSync(file).size
+    const CHUNK = 64 * 1024
+    let pos = size
+    let carry = ""
+    while (pos > 0 && out.length < limit) {
+      const start = Math.max(0, pos - CHUNK)
+      const len = pos - start
+      const buf = Buffer.alloc(len)
+      readSync(fd, buf, 0, len, start)
+      const text = buf.toString("utf8") + carry
+      const lines = text.split("\n")
+      // 第一段可能是不完整行（除非已到文件头），留到下一轮与更前面的块拼接
+      carry = start > 0 ? lines.shift() : ""
+      for (let i = lines.length - 1; i >= 0 && out.length < limit; i -= 1) {
+        const line = lines[i].trim()
+        if (!line) continue
+        try {
+          const r = JSON.parse(line)
+          if (r && typeof r === "object") out.push(r)
+        } catch {
+          /* 坏行跳过 */
+        }
+      }
+      pos = start
+    }
+    // 文件头那一段（carry）也是完整行来源
+    if (carry && out.length < limit) {
+      try {
+        const r = JSON.parse(carry.trim())
+        if (r && typeof r === "object") out.push(r)
+      } catch {
+        /* 坏行跳过 */
+      }
+    }
+  } catch {
+    /* 读不了就返回已采集部分 */
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        /* 已关 */
+      }
+    }
+  }
+  out.reverse() // 恢复时间正序
+  return out
+}
+
+/** 读 timing.jsonl 最近 limit 条可解析记录，统计 p50/p95/错误分布。
+ *  0.1.1：主档不足 limit 时补读滚动档 timing.jsonl.1（刚滚动过不再 sampled 偏少）。 */
 function timingStats(dir, limit) {
   const file = join(dir, "timing.jsonl")
   const empty = {
@@ -162,24 +252,12 @@ function timingStats(dir, limit) {
     errors: 0, errorRate: 0, byType: {}, byStatus: {}, window: { first: null, last: null },
   }
   if (!existsSync(file)) return empty
-  let lines = []
-  try {
-    lines = readFileSync(file, "utf8").split("\n")
-  } catch {
-    return empty
+  let recs = tailRecords(file, limit)
+  if (recs.length < limit) {
+    const older = tailRecords(join(dir, "timing.jsonl.1"), limit - recs.length)
+    if (older.length) recs = older.concat(recs)
   }
-  const recs = []
-  for (let i = lines.length - 1; i >= 0 && recs.length < limit; i -= 1) {
-    const line = lines[i].trim()
-    if (!line) continue
-    try {
-      const r = JSON.parse(line)
-      if (r && typeof r === "object") recs.push(r)
-    } catch {
-      /* 坏行跳过 */
-    }
-  }
-  recs.reverse() // 恢复时间正序
+  if (recs.length === 0) return empty
   const totals = recs.map((r) => Number(r.total_ms)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b)
   const ttfbs = recs.map((r) => Number(r.ttfb_ms)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b)
   const byType = {}
@@ -218,13 +296,19 @@ function timingStats(dir, limit) {
  */
 export async function executeRisk(args = {}, ctx = {}, options = {}) {
   if (ctx.abort?.aborted) {
-    throw Object.assign(new Error("已取消"), { status: 400 })
+    throw Object.assign(new Error("已取消"), { status: 400, code: "cancelled" })
   }
   const limit = Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(200, Math.trunc(Number(args.limit)))) : 50
   const dir = stableDir(options)
   const nowMs = Date.now()
   const buckets = breakerBuckets(readBreakerState(dir), nowMs)
   const open = buckets.filter((b) => b.state === "open")
+  // 0.1.1：共因闸（0.9.26 最关键的语义）——配置 + 全局桶是否已被 trip。
+  //   breaker.mjs 里只有 trip()（跨账号共因）产生的全局冷却带 reason；
+  //   据此判定「全局桶 open 且 reason 非空」= 共因闸已升级为通道级冷却。
+  const consensusN = intEnv("MARVIS_RISK_CONSENSUS", DEFAULT_CONSENSUS, { allowZero: true })
+  const globalBucket = buckets.find((b) => b.bucket === GLOBAL_BUCKET)
+  const consensusTripped = Boolean(globalBucket && globalBucket.state !== "closed" && globalBucket.reason)
   return {
     source: "local-files",
     network: false,
@@ -235,9 +319,16 @@ export async function executeRisk(args = {}, ctx = {}, options = {}) {
       scope: String(process.env.MARVIS_RISK_SCOPE ?? "").trim().toLowerCase() === "global" ? "global" : "account",
       anyOpen: open.length > 0,
       openBuckets: open.length,
+      consensus: {
+        n: consensusN,
+        windowMs: intEnv("MARVIS_RISK_WINDOW_MS", DEFAULT_CONSENSUS_WINDOW_MS),
+        enabled: consensusN > 0,
+        tripped: consensusTripped,
+        globalRetryAfterMs: globalBucket?.retryAfterMs ?? 0,
+      },
       buckets,
     },
-    transport: transportStatus(dir),
+    transport: transportStatus(dir, options),
     pacing: pacingParams(),
     timing: timingStats(dir, limit),
   }
