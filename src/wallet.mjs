@@ -17,7 +17,7 @@
 
 import { marvisModule } from "./marvis-src.mjs"
 import { readMarvisAccounts, filterAccounts } from "./accounts.mjs"
-import { mergeSignal } from "./signal.mjs"
+import { mergeSignal, awaitSignal } from "./signal.mjs"
 import { errorCode, sanitizeProbeError } from "./errors.mjs"
 // R12-T4：200 + 业务错误码 / error 信封不得当成功钱包（与 probe 同一份判据）。
 import { bizCodeOf, hasErrorEnvelope } from "./envelope.mjs"
@@ -62,6 +62,10 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
   if (picked.length === 0) {
     throw Object.assign(new Error(`没有匹配「${args.account}」的 marvis 账号。`), { status: 400 })
   }
+  // R13-T8：类型守卫 —— 非字符串账号名不得被 String() 强转成 "…" 后静默匹配/发请求。
+  if (args.account !== undefined && typeof args.account !== "string") {
+    throw Object.assign(new Error("args.account 必须是字符串账号名（可省略）。"), { status: 400 })
+  }
 
   // 0.1.2：预算计时从惰性 import 之前起算（native SDK 加载也吃宿主 55s）
   const startedAt = Date.now()
@@ -94,15 +98,26 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
     // 0.1.2：剩余预算不足一个完整账号窗口时，超时只能算「预算不足、未测」，
     //   不能记成账号自身 timeout（否则 agent 会建议重登/换号）。
     const budgetClamped = remaining < PER_ACCOUNT_MS
+    // R13-T6/T7：把每账号合并信号提到 try 外 —— 读 body 也要可取消，且 catch 里
+    //   要能按 signal.reason.name 区分「本地 deadline」与「用户取消」。
+    const acctSignal = mergeSignal(ctx.abort, Math.min(PER_ACCOUNT_MS, remaining))
     try {
       const res = await directFetch(WALLET_URL, {
         method: "POST",
         headers: businessHeaders(acct, { query: body, method: "POST" }),
         body,
         // 0.1.2：按剩余预算钳制，绝不让最后一个账号把总时长顶过 45s
-        signal: mergeSignal(ctx.abort, Math.min(PER_ACCOUNT_MS, remaining)),
+        signal: acctSignal,
       })
-      const text = await res.text()
+      // R13-T6：读 body 期间宿主取消 —— 旧版直接 await res.text() 后照常解析成功，
+      //   把一次已被取消的查询报成成功行（数据可能来自半截响应）。用 awaitSignal
+      //   让取消立即中断，并在解析前再确认一次取消状态。
+      //   边界（与既有 M4 契约对齐）：取消发生在**响应已完整返回之后**（进入本行前
+      //   信号已 aborted）时，body 是完整响应，照常计入部分结果；只有取消**打断**
+      //   了 body 读取才判 cancelled，避免把半截响应当成功。
+      const abortedBeforeRead = acctSignal?.aborted === true
+      const text = await awaitSignal(res.text(), abortedBeforeRead ? null : acctSignal)
+      if (!abortedBeforeRead) acctSignal?.throwIfAborted?.()
       if (!res.ok) {
         accounts.push({ displayName, error: `HTTP ${res.status}`, code: `http_${res.status}`, avail: null, total: null, frozen: null })
         continue
@@ -171,7 +186,16 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
       }
       accounts.push(row)
     } catch (err) {
-      const code = errorCode(err)
+      // R13-T7：directFetch 的 AbortError 恒 name:"AbortError"，无视 signal.reason ——
+      //   本地 deadline 到期（reason=TimeoutError）会被误报成 aborted（用户取消）。
+      //   与 probeFailureCode 同口径：先认 TimeoutError，再认宿主取消，最后走 errorCode。
+      const reasonName = String(acctSignal?.reason?.name ?? err?.reason?.name ?? "")
+      const code =
+        err?.name === "TimeoutError" || reasonName === "TimeoutError"
+          ? "timeout"
+          : ctx.abort?.aborted
+            ? "aborted"
+            : errorCode(err)
       // 预算钳制导致的超时 / 宿主取消：账号没拿到公平探测窗口，进 pending。
       if (budgetClamped && code === "timeout") {
         budgetExhausted = true

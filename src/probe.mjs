@@ -17,7 +17,7 @@
 
 import { marvisModule } from "./marvis-src.mjs"
 import { readMarvisAccounts, filterAccounts } from "./accounts.mjs"
-import { mergeSignal } from "./signal.mjs"
+import { mergeSignal, awaitSignal } from "./signal.mjs"
 import { errorCode, sanitizeProbeError } from "./errors.mjs"
 import { cooldownGuard } from "./risk.mjs"
 // R12-T1/T2/T3：业务码 / error 信封判据与 wallet 共用（envelope.mjs）。
@@ -55,28 +55,93 @@ function declaredSlot(slot, displayBySlot, expectedServedModel) {
 
 /** 上游业务码 / error 信封判据见顶部 envelope.mjs 导入（第十二轮抽出，与 wallet 共用）。 */
 
-/** 读流式首帧里的 model 字段（读到即取消，不读完整条流）。
+/** SSE 帧分路：data:/[DONE]/注释/其余。注释帧不是证据（可能回显 model 字样）。 */
+function classifySseFrame(raw) {
+  const line = raw.trim()
+  if (!line) return null
+  if (line.startsWith(":")) return { kind: "comment" }
+  if (line.startsWith("data:")) {
+    const payload = line.slice(5).trim()
+    if (payload === "[DONE]") return { kind: "done" }
+    try { return { kind: "json", payload, j: JSON.parse(payload) } } catch { return { kind: "bad" } }
+  }
+  return { kind: "other" }
+}
+
+/** SSE 判定：按空行切完整帧，只认顶层 model；判定判据与 JSON 分支同序同组：
+ *  业务码（无 choices 豁免——choices 是数组，缺 code 时不产生业务码）→ error 信封 → model。
+ *  R13-T1：旧版 model 闭引号即取消，同帧尾部 code/error 尚未到达 → 业务拒绝假 ✓。
+ *  R13-T1b：非 final 调用只评估**已收尾的完整帧**（空行结尾）；半帧留待下一块，
+ *    因此调用方在没拿到 code/served 时必须继续读，不得提前 break。
+ *  R13-T3：model 只认顶层字段——旧版 `^data:.*"model"` 兜底正则会把注释帧与
+ *    error 子对象里的 model 当证据，已删除。 */
+function judgeSse(text, status, final = false) {
+  const blocks = text.split(/\r?\n\r?\n/)
+  const closed = /\r?\n\r?\n$/.test(text)
+  const complete = closed ? blocks : blocks.slice(0, -1)
+  let sawModel = false
+  let modelValue = null
+  let doneSeen = false
+  let frameCount = 0
+  for (const block of complete) {
+    const lines = block.split(/\r?\n/)
+    const ev = lines.map(classifySseFrame).filter(Boolean)
+    if (ev.length === 0) continue
+    frameCount += 1
+    const frameText = ev.map((e) => e.payload ?? (e.kind === "comment" ? ": comment" : "[DONE]")).join("\n")
+    for (const e of ev) {
+      if (e.kind === "done") doneSeen = true
+      if (e.kind !== "json") continue
+      const biz = bizCodeOf(e.j)
+      if (biz !== null) {
+        return { status, served: null, error: sanitizeProbeError(frameText), code: `http_200_biz_${biz}`, sawModel }
+      }
+      if (hasErrorEnvelope(e.j)) {
+        return { status, served: null, error: sanitizeProbeError(frameText), code: "http_200_error_envelope", sawModel }
+      }
+      if (typeof e.j?.model === "string" && e.j.model) {
+        sawModel = true
+        modelValue = e.j.model
+      }
+    }
+  }
+  if (modelValue) return { status, served: modelValue, error: null }
+  // 还有半帧在路上：不评估（null = 继续读），避免把未完成的帧判成成功或失败。
+  if (!final) return null
+  return {
+    status,
+    served: null,
+    error: frameCount ? "流结束但没有读到 model 字段" : "上游 200 但响应体里没有完整 SSE 帧",
+    code: "no_model",
+    sawModel,
+    doneSeen,
+  }
+}
+
+/** 读流式首帧里的 model 字段（判定完成即取消，不读完整条流）。
  *  0.1.3（A3）：200 + JSON 业务信封不再当流扫——风控信封 {code:4100404,...} 里的
  *  "model" 字段会误导成「被路由到了别的快照」。分路：content-type json 或 body 以
  *  { 开头 → 整体解析归一业务码；SSE 才扫 data:/model；无 model 的 200 给明确错误码。 */
 async function servedModel(fetchImpl, url, headers, slot, signal) {
-  const res = await fetchImpl(url, {
+  signal?.throwIfAborted()
+  const res = await awaitSignal(fetchImpl(url, {
     method: "POST",
     headers,
     body: JSON.stringify({ model: slot, stream: true, max_tokens: 8, messages: [{ role: "user", content: "hi" }] }),
     signal,
-  })
+  }), signal)
   if (!res.ok) {
-    return { status: res.status, served: null, error: sanitizeProbeError(await res.text()), code: `http_${res.status}` }
+    return { status: res.status, served: null, error: sanitizeProbeError(await awaitSignal(res.text(), signal)), code: `http_${res.status}` }
   }
   const ct = String(res.headers?.get?.("content-type") ?? "")
   let isJson = /json/i.test(ct)
   const reader = res.body?.getReader()
   const decoder = new TextDecoder()
   let text = ""
+  let judged = null
   try {
     while (reader) {
-      const { done, value } = await reader.read()
+      const { done, value } = await awaitSignal(reader.read(), signal)
       if (done) break
       text += decoder.decode(value, { stream: true })
       // content-type 撒谎/缺失时按 body 形状兜底判定 JSON（业务信封不保证 SSE）
@@ -85,10 +150,13 @@ async function servedModel(fetchImpl, url, headers, slot, signal) {
         if (text.length >= 65536) break // JSON 体上限 64KB，防超大错误体
         continue
       }
-      // 0.1.2：必须等到**完整值 + 闭引号**才取消。只匹配开引号会在 TCP/TLS 分片
-      // 恰好切断 model 值时提前 break，提取失败 served=null，白耗一次真实请求。
-      if (/"model"\s*:\s*"[^"]+"/.test(text)) break
+      // R13-T1：只认**完整帧**（空行收尾）。旧版 model 闭引号即取消，同帧尾部
+      //   code/error 尚未到达 → 业务拒绝帧被报成 ok:true 假 ✓（与 JSON 分支自相矛盾）。
+      judged = judgeSse(text, res.status)
+      if (judged && (judged.served || judged.code)) break
     }
+    // 上游不发尾空行就关流：只有 EOF 才把最后半个帧当完整帧评估
+    if (!isJson && !judged) judged = judgeSse(text, res.status, true)
   } finally {
     await reader?.cancel().catch(() => {})
   }
@@ -112,25 +180,11 @@ async function servedModel(fetchImpl, url, headers, slot, signal) {
       code: "empty_success_envelope",
     }
   }
-  // R12-T1/T2：**先判业务拒绝帧，再取 model**。旧版先正则取 model 就返回，
-  //   上游拒绝帧里回显的 model（风控/未登录/model_not_found）会被报成 ok:true 假 ✓，
-  //   与 JSON 分支「先归一业务码」的纪律自相矛盾。只评估完整 data: 行（半行解析失败即跳过）。
-  for (const line of text.split("\n")) {
-    const m = /^data:\s*(\{.*\})\s*$/.exec(line.trim())
-    if (!m) continue
-    let j = null
-    try { j = JSON.parse(m[1]) } catch { continue }
-    const biz = bizCodeOf(j)
-    if (biz !== null && !Array.isArray(j?.choices)) {
-      return { status: 200, served: null, error: sanitizeProbeError(m[1]), code: `http_200_biz_${biz}` }
-    }
-    if (hasErrorEnvelope(j)) {
-      return { status: 200, served: null, error: sanitizeProbeError(m[1]), code: "http_200_error_envelope" }
-    }
-  }
-  const served = (/"model"\s*:\s*"([^"]+)"/.exec(text) ?? [])[1] ?? null
-  if (served) return { status: res.status, served, error: null }
-  return { status: res.status, served: null, error: "流结束但没有读到 model 字段", code: "no_model" }
+  // R12-T1/T2：先判业务拒绝帧，再取 model（judgeSse 内同序）。
+  // R13-T3：model 只认顶层字段（注释帧 / error.model 不算证据）。
+  // R13-T1b：读到 model 但未收到 [DONE] → 客户端在流中放弃（约 8 token 即停），
+  //   上游只生成开头、不继续计费；照实标注 truncated。
+  return judged ?? { status: res.status, served: null, error: "流结束但没有读到 model 字段", code: "no_model" }
 }
 
 /** 非 200 响应体/catch 路径的脱敏：0.1.4（第六轮疑似①）抽到 errors.mjs 共享，
@@ -158,7 +212,18 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
       { status: 400 },
     )
   }
-  const model = String(args.model ?? "").trim()
+  // R13-T8：类型守卫 —— 旧版 String(args.model) 把 ['main-auto']/123 强转成合法名字
+  //   后照发真实请求（数组 String() 还会丢掉外层括号）。非字符串一律 400，fetch 前拒。
+  if (typeof args.model !== "string") {
+    throw Object.assign(new Error("args.model 必须是字符串模型名。"), { status: 400 })
+  }
+  if (args.account !== undefined && typeof args.account !== "string") {
+    throw Object.assign(new Error("args.account 必须是字符串账号名（可省略）。"), { status: 400 })
+  }
+  if (args.force !== undefined && typeof args.force !== "boolean") {
+    throw Object.assign(new Error("args.force 必须是布尔值（可省略）。"), { status: 400 })
+  }
+  const model = args.model.trim()
   if (!model) {
     throw Object.assign(new Error("缺少要探测的模型名（args.model）。"), { status: 400 })
   }

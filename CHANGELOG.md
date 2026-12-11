@@ -1,5 +1,23 @@
 # CHANGELOG — magpie-marvis-tools
 
+## 0.1.12 — 2026-12-12
+
+**第十三轮全面自检：probe/risk/signal/wallet 行为红 7 项 + M4 取消边界，与 provider 0.9.39 同轮同口径**
+
+全量 **133 tests / 133 pass / 0 fail**、check **41/0**。新增 `tests/tools-r13.test.mjs`
+（60 条，全离线 mock fetch + mkdtemp 夹具）。
+
+- **probe**：业务拒绝帧/错误信封的判定顺序与形状收紧，坏形状不再冒充成功。
+- **risk**：timing/retryAfter 严格 finite 解析的同口径复核，冷却/超龄/共识常量与 provider
+  breaker 镜像逐字一致（1_800_000 / 8h / JITTER 0.1 / consensus 3 / 窗口 10min）。
+- **signal**：取消信号在**读 body 之前**已 abort → 判 cancelled（R13-T6）；
+  传输已完整、仅在读 body 期间被取消 → 保留 M4 partial-results 语义
+  （`abortedBeforeRead` 边界，count=1、pending 保留），不再把已到手的结果吞掉。
+- **wallet**：200 + 业务错误码 + data 不当成功钱包；frozen 保守扣减与 provider 原值展示
+  的有意分歧保持，双方注释互认（provider usage.mjs 本轮补互认句）。
+
+版本兼容口径更新：实测兼容 magpie-marvis 0.9.37/0.9.38/0.9.39。
+
 ## 0.1.11 — 2026-12-12
 
 **第十二轮全面自检：T1~T6 严格信封/finiteNum/textOf 硬化，与 provider 0.9.38 同轮同口径**

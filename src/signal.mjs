@@ -5,6 +5,24 @@
 //   engines（Node≥22.19 / Bun）都有 any()，兜底属潜伏路径，但语义不能丢：
 //   手工监听两路信号转发到一个 controller，任一触发即取消。
 
+/** 等待不信任 fetch/body 的取消实现；保留第一触发源并及时摘监听。 */
+export async function awaitSignal(value, signal) {
+  signal?.throwIfAborted()
+  if (!signal) return await value
+  let onAbort
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason ?? new DOMException("已取消", "AbortError"))
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+  try {
+    const result = await Promise.race([value, aborted])
+    signal.throwIfAborted()
+    return result
+  } finally {
+    signal.removeEventListener("abort", onAbort)
+  }
+}
+
 /** 合并宿主取消信号与本地超时；任何一路触发都取消。 */
 export function mergeSignal(abort, timeoutMs) {
   const deadline = AbortSignal.timeout(timeoutMs)

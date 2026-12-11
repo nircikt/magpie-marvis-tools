@@ -423,7 +423,12 @@ export async function executeRisk(args = {}, ctx = {}, options = {}) {
   }
   // 0.1.3（A4）：limit 传 null（宿主预校验之外的手工校验）不得被 Number(null)=0 钳成 1
   //   ——先落默认 50；非法非空值（NaN）才回落默认。
-  const n = args.limit == null ? NaN : Number(args.limit)
+  // R13-T9：Number(true)=1、Number([1])=1、Number("0x1")=1 都会把坏形状钳成合法样本数
+  //   （采样 1 条被当统计结论）。只认有限 number 或纯十进制串，其余一律默认 50。
+  const rawLimit = args.limit
+  let n = NaN
+  if (typeof rawLimit === "number") n = Number.isFinite(rawLimit) ? rawLimit : NaN
+  else if (typeof rawLimit === "string" && /^[+-]?\d+$/.test(rawLimit.trim())) n = Number(rawLimit.trim())
   const limit = Number.isFinite(n) && n > 0 ? Math.max(1, Math.min(200, Math.trunc(n))) : 50
   const dir = stableDir(options)
   const nowMs = Date.now()
