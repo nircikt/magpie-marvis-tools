@@ -1,5 +1,14 @@
 # CHANGELOG — magpie-marvis-tools
 
+## 0.1.6 — 2026-12-11
+
+**第七轮自检修复（离线复现红→绿，零真实上游请求）：**
+- **R7-T1（P1）**：wallet.mjs `finite()` 只做 `Number.isFinite(Number(v))` —— `Number(null)=Number("")=Number(false)=Number(" ")=0` 骗过守卫，把上游「没回这个字段」伪造成 0，绕开 no_data 判定（agent 误读「钱包空了/用尽」）。与 usage.mjs / aipy hasNum 同口径：null/布尔/空串/纯空白一律 undefined，绝不伪造 0。
+- **R7-S2（P3）**：tools-r6 三条跨仓对照（WS_ONLY_SLOTS/breaker/pacing）在平级 provider 缺失时 `t.skip` 静默跳过 → 契约守卫「环境不符即不跑」的假绿窗口。改 assert.ok 缺失即标红。
+- 同步 README 当前版本 / marvis-src 兼容文案至 0.1.6（实测兼容 magpie-marvis 0.9.32/0.9.33）。
+
+基线 0.1.5（79 测试 / check 41），本轮 +1 条第七轮回归（wallet 显式 null/空串/布尔），全量 **80 tests / 80 pass / 0 fail**，check **41/0**。
+
 ## 0.1.5 — 2026-12-11
 
 **第六轮审计修复（逐项离线复现红→绿，零真实上游请求）：**

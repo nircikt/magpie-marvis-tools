@@ -20,7 +20,13 @@ import { readMarvisAccounts, filterAccounts } from "./accounts.mjs"
 import { mergeSignal } from "./signal.mjs"
 import { errorCode, sanitizeProbeError } from "./errors.mjs"
 
+// R7-T1（第七轮）：缺失 ≠ 0。Number(null)=0、Number("")=0、Number(false)=0、Number(" ")=0
+//   都会骗过 Number.isFinite 守卫，把上游的「没回这个字段」伪造成 0（agent 误读「钱包空了」）。
+//   与 usage.mjs / aipy hasNum 同口径：null/布尔/空串/纯空白一律 undefined，绝不伪造 0。
 const finite = (v) => {
+  if (v == null) return undefined
+  if (typeof v === "boolean") return undefined
+  if (typeof v === "string" && v.trim() === "") return undefined
   const n = Number(v)
   return Number.isFinite(n) ? n : undefined
 }

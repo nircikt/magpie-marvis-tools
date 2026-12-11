@@ -1165,3 +1165,35 @@ test("marvis_login_status：形状诊断零网络，令牌绝不外泄（D1）",
   const dumped = JSON.stringify(out)
   assert.ok(!dumped.includes("REAL-TOKEN-KEY") && !dumped.includes("API-TOKEN") && !dumped.includes("REFRESH-XYZ"), "令牌绝不进返回值")
 })
+test("R7-T1 marvis_quota：显式 null/空串/布尔 一律 null，不 Number() 成 0（第七轮）", async () => {
+  const dir = tmpDir("quota-null-strings")
+  writeAuth(dir, {
+    "marvis#n1": { accountId: "N1", access: "TOKEN-1", metadata: { openid: "openid1" } },
+    "marvis#n2": { accountId: "N2", access: "TOKEN-2", metadata: { openid: "openid2" } },
+  })
+  const realFetch = globalThis.fetch
+  let n = 0
+  globalThis.fetch = mockFetch(async () => {
+    n += 1
+    // 显式 null / 空串 / 布尔 false —— Number() 全会变 0，必须被守成 null
+    const data = n === 1
+      ? { total_tokens: null, used_tokens: "", frozen_tokens: false, avail_tokens: " " }
+      : { total_tokens: "  ", used_tokens: null, avail_tokens: false }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ data }) }
+  })
+  try {
+    const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
+    const out = await plugin.tool.marvis_quota.execute({}, { directory: dir })
+    const n1 = out.accounts.find((a) => a.displayName === "N1")
+    const n2 = out.accounts.find((a) => a.displayName === "N2")
+    assert.equal(n1.code, "no_data", "全 null/空串/布尔 → 没数据，不是 {avail:0,...}")
+    assert.equal(n1.avail, null)
+    assert.equal(n1.total, null)
+    assert.equal(n1.frozen, null)
+    assert.equal(n2.code, "no_data")
+    assert.equal(n2.avail, null)
+    assert.ok(!JSON.stringify(out).includes('"avail":0'), "绝不把 null/空串/布尔报成 0")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})

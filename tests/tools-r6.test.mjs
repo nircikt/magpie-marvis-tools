@@ -135,19 +135,19 @@ test("T6-8b：marvis_quota description 是配置目录口径，不再误导「�
 
 // ───────────────────────── D1-D3 README 文案 ─────────────────────────
 
-test("D1：README 当前版本行与 package.json 一致，轮次是第六轮（不得写第四轮）", () => {
+test("D1：README 当前版本行与 package.json 一致，轮次是第七轮（不得写第六轮）", () => {
   const readme = readFileSync(join(ROOT, "README.md"), "utf8")
   const line = readme.split("\n").find((l) => l.includes("当前版本"))
   assert.ok(line, "README 要有「当前版本」行")
   assert.ok(line.includes(PKG_VER), `当前版本行须含 package.json 版本 ${PKG_VER}`)
-  assert.ok(line.includes("第六轮自检修复"), `当前版本对应第六轮：${line}`)
-  assert.ok(!line.includes("第四轮自检修复"), "不得写成第四轮（那是 0.1.3）")
+  assert.ok(line.includes("第七轮自检修复"), `当前版本对应第七轮：${line}`)
+  assert.ok(!line.includes("第六轮自检修复"), "不得写成第六轮（那是 0.1.5）")
 })
 
-test("D2：README 测试数归属正确——79/41 是当前版本第六轮，0.1.3 第四轮是 47/37", () => {
+test("D2：README 测试数归属正确——80/41 是当前版本第七轮，0.1.3 第四轮是 47/37", () => {
   const readme = readFileSync(join(ROOT, "README.md"), "utf8")
   assert.ok(!readme.includes("0.1.3 第五轮修复后实测"), "测试数不得归到 0.1.3 名下")
-  assert.ok(readme.includes(`${PKG_VER} 第六轮修复后实测：79`), `79 测试归属当前版本 ${PKG_VER} 第六轮`)
+  assert.ok(readme.includes(`${PKG_VER} 第七轮修复后实测：80`), `80 测试归属当前版本 ${PKG_VER} 第七轮`)
   assert.ok(/0\.1\.3 第四轮 47/.test(readme), "0.1.3 第四轮 47/37 作历史对照")
 })
 
@@ -160,7 +160,7 @@ test("D3：README 测试命令覆盖全部 tests/*.test.mjs（照抄能跑出全
 
 // ───────────────────────── D4 marvisModule 兼容版本文案 ─────────────────────────
 
-test("D4：marvisModule 501 文案同步当前版本「实测兼容 0.9.31/0.9.32」（不再写 0.1.3/0.9.29）", async () => {
+test("D4：marvisModule 501 文案同步当前版本「实测兼容 0.9.32/0.9.33」（不再写 0.1.3/0.9.29）", async () => {
   const stub = tmpDir("d4-stub")
   mkdirSync(join(stub, "src"), { recursive: true })
   writeFileSync(join(stub, "src", "context.mjs"), `export const BASE="https://stub.example";`, "utf8")
@@ -168,7 +168,7 @@ test("D4：marvisModule 501 文案同步当前版本「实测兼容 0.9.31/0.9.3
     () => marvisModule("src/context.mjs", { marvisDir: stub }, ["__definitely_missing__"]),
     (err) => {
       assert.equal(err.status, 501)
-      assert.ok(err.message.includes(`${PKG_VER} 实测兼容 0.9.31/0.9.32`), `文案要同步当前版本：${err.message}`)
+      assert.ok(err.message.includes(`${PKG_VER} 实测兼容 0.9.32/0.9.33`), `文案要同步当前版本：${err.message}`)
       assert.ok(!err.message.includes("0.1.3 实测兼容"), "不得再写 0.1.3 实测兼容 0.9.29/0.9.30")
       return true
     },
@@ -253,7 +253,7 @@ function extractConst(src, name) {
 }
 
 test("疑似④：WS_ONLY_SLOTS——tools risk 输出 == provider context.mjs 导出真值", async (t) => {
-  if (!existsSync(join(MARVIS_ROOT, "src", "context.mjs"))) return t.skip("平级 magpie-marvis 不存在，跳过对照")
+  assert.ok(existsSync(join(MARVIS_ROOT, "src", "context.mjs")), "平级 magpie-marvis 不存在——跨仓对照守卫不能静默跳过（R7-S2）")
   const mod = await marvisModule("src/context.mjs", {}, ["WS_ONLY_SLOTS"])
   const dir = tmpDir("s4-ws")
   await withEnvCleared(RISK_ENVS, async () => {
@@ -264,7 +264,7 @@ test("疑似④：WS_ONLY_SLOTS——tools risk 输出 == provider context.mjs �
 })
 
 test("疑似④：冷却基数/8h 上限/consensus 默认——tools risk == provider breaker.mjs 常量", async (t) => {
-  if (!existsSync(join(MARVIS_ROOT, "src", "breaker.mjs"))) return t.skip("平级 magpie-marvis 不存在，跳过对照")
+  assert.ok(existsSync(join(MARVIS_ROOT, "src", "breaker.mjs")), "平级 magpie-marvis 不存在——跨仓对照守卫不能静默跳过（R7-S2）")
   const src = readFileSync(join(MARVIS_ROOT, "src", "breaker.mjs"), "utf8")
   const base = extractConst(src, "DEFAULT_COOLDOWN_MS")
   const max = extractConst(src, "MAX_COOLDOWN_MS")
@@ -290,7 +290,7 @@ test("疑似④：冷却基数/8h 上限/consensus 默认——tools risk == pro
 })
 
 test("疑似④：pacing 默认 minMs/jitterMs/idleMs/scope——tools risk == provider pacing.mjs 实例真值", async (t) => {
-  if (!existsSync(join(MARVIS_ROOT, "src", "pacing.mjs"))) return t.skip("平级 magpie-marvis 不存在，跳过对照")
+  assert.ok(existsSync(join(MARVIS_ROOT, "src", "pacing.mjs")), "平级 magpie-marvis 不存在——跨仓对照守卫不能静默跳过（R7-S2）")
   const mod = await marvisModule("src/pacing.mjs", {}, ["createPacing"])
   const dir = tmpDir("s4-pacing")
   await withEnvCleared(RISK_ENVS, async () => {
