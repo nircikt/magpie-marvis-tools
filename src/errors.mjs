@@ -37,11 +37,15 @@ export function errorCode(err, status) {
 
 /** 敏感串脱敏（0.1.4 第六轮疑似①：从 probe.mjs 抽到共享模块，wallet/probe 的
  *  catch 路径同一份闭环）。上游错误体/异常消息可能回显请求头、Bearer 令牌或长
- *  openid（某些网关会 echo；Node24 JSON.parse 错误还带 ~10 字符原文片段）：
- *  截 160 字后把 Bearer 串与 ≥20 位字母数字长串一律打码。 */
+ *  openid（某些网关会 echo；Node24 JSON.parse 错误还带 ~10 字符原文片段）。
+ *  R8-B6 (round 8): **mask before truncate** (the old slice(0,160) first cuts cross-boundary tokens into
+ *  <20 残段漏码）；mv_/1_ 前缀串不设 20 长度门槛；JWT 整条打码（不限 alg 首）。
+ *  与 provider scripts/probe-served-model.mjs 同款，改动须两处同步。 */
 export function sanitizeProbeError(raw) {
   return String(raw ?? "")
-    .slice(0, 160)
     .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [已脱敏]")
+    .replace(/\beyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,}){1,2}/g, "[已脱敏]")
+    .replace(/\b(?:mv_|1_)[A-Za-z0-9._-]{4,}/g, "[已脱敏]")
     .replace(/[A-Za-z0-9_\-]{20,}/g, "[已脱敏]")
+    .slice(0, 160)
 }

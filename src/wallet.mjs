@@ -20,15 +20,17 @@ import { readMarvisAccounts, filterAccounts } from "./accounts.mjs"
 import { mergeSignal } from "./signal.mjs"
 import { errorCode, sanitizeProbeError } from "./errors.mjs"
 
-// R7-T1（第七轮）：缺失 ≠ 0。Number(null)=0、Number("")=0、Number(false)=0、Number(" ")=0
-//   都会骗过 Number.isFinite 守卫，把上游的「没回这个字段」伪造成 0（agent 误读「钱包空了」）。
-//   与 usage.mjs / aipy hasNum 同口径：null/布尔/空串/纯空白一律 undefined，绝不伪造 0。
+// R7-T1（第七轮）：缺失 ≠ 0。R8-B1（第八轮）收紧：Number([])=0、Number([5])=5、
+//   Number("0x10")=16、Number("1e3")=1000 也会骗过 Number.isFinite —— 只认 number 类型
+//   或普通十进制数字串（上游实测回 "10000000" 这类字符串）；数组/对象/布尔/进制/指数/
+//   纯空白一律 undefined，绝不伪造。与 provider usage.mjs 同口径（第八轮同步）。
 const finite = (v) => {
-  if (v == null) return undefined
-  if (typeof v === "boolean") return undefined
-  if (typeof v === "string" && v.trim() === "") return undefined
-  const n = Number(v)
-  return Number.isFinite(n) ? n : undefined
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined
+  if (typeof v === "string" && /^[+-]?\d+(?:\.\d+)?$/.test(v.trim())) {
+    const n = Number(v.trim())
+    return Number.isFinite(n) ? n : undefined
+  }
+  return undefined
 }
 
 /** 总预算：45s，留 10s 余量给宿主 55s 硬限 */

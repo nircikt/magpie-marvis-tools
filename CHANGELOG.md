@@ -1,5 +1,15 @@
 # CHANGELOG — magpie-marvis-tools
 
+## 0.1.7 — 2026-12-11
+
+**第八轮自检修复（离线复现红→绿，零真实上游请求）：**
+- **R8-B1（P2）**：wallet.mjs `finite()` 仅 `Number.isFinite(Number(v))` —— `Number([])=0`、`Number([5])=5`、`Number(false)=0`、`Number("0x10")=16`、`Number("1e3")=1000` 骗过守卫，把上游非法/缺失值伪造成数字（agent 误读钱包余额）。改严格守卫：仅接受有限 number 或十进制字符串（trim 后 `/^[+-]?\d+(?:\.\d+)?$/`），数组/对象/布尔/十六进制/指数/纯空白一律 undefined → no_data，绝不伪造 0。与 provider usage.mjs（R8-B2）同口径。
+- **R8-B6（P3）**：errors.mjs sanitizeProbeError 先 slice(0,160) 后打码 → 跨 160 边界的令牌被切半各自漏打码；短 mv_/1_（<20）与 typ 首 JWT 漏网。改先打码后截断（Bearer→JWT→mv_/1_ 阈值降到 4→通用 20+→slice），与 provider probe-served-model.mjs 两份同步。
+- **R8-B12（P3）**：wallet.mjs 注释误称「与 aipy hasNum 同口径」（aipy 实为 bare Number.isFinite，并不严格）→ 更正注释，严格守卫以本插件为准。
+
+基线 0.1.6（80 测试），本轮 +2 条第八轮回归，全量 **82 tests / 82 pass / 0 fail**，check **41/0**。
+实测兼容 magpie-marvis 0.9.33/0.9.34。
+
 ## 0.1.6 — 2026-12-11
 
 **第七轮自检修复（离线复现红→绿，零真实上游请求）：**

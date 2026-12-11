@@ -1197,3 +1197,58 @@ test("R7-T1 marvis_quota：显式 null/空串/布尔 一律 null，不 Number() 
     globalThis.fetch = realFetch
   }
 })
+
+test("R8-B1 marvis_quota：数组/进制串/指数串不伪造数值（第八轮）", async () => {
+  const dir = tmpDir("quota-array-hex")
+  writeAuth(dir, {
+    "marvis#a1": { accountId: "A1", access: "TOKEN-1", metadata: { openid: "openid1" } },
+    "marvis#a2": { accountId: "A2", access: "TOKEN-2", metadata: { openid: "openid2" } },
+    "marvis#a3": { accountId: "A3", access: "TOKEN-3", metadata: { openid: "openid3" } },
+    "marvis#a4": { accountId: "A4", access: "TOKEN-4", metadata: { openid: "openid4" } },
+  })
+  const realFetch = globalThis.fetch
+  let n = 0
+  globalThis.fetch = mockFetch(async () => {
+    n += 1
+    const data = n === 1
+      ? { total_tokens: [], used_tokens: [], avail_tokens: [] }
+      : n === 2
+        ? { total_tokens: [10000000], used_tokens: [5] }
+        : n === 3
+          ? { total_tokens: "0x10", used_tokens: "1e3" }
+          : { total_tokens: "10000000", used_tokens: "0", avail_tokens: "10000000" }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ data }) }
+  })
+  try {
+    const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
+    const out = await plugin.tool.marvis_quota.execute({}, { directory: dir })
+    for (const name of ["A1", "A2", "A3"]) {
+      const a = out.accounts.find((x) => x.displayName === name)
+      assert.equal(a.code, "no_data", name + " 数组/进制/指数 → 没数据")
+      assert.equal(a.avail, null)
+      assert.equal(a.total, null)
+    }
+    const a4 = out.accounts.find((x) => x.displayName === "A4")
+    assert.equal(a4.total, 10000000, "合法十进制数字串仍原样接受")
+    assert.equal(a4.avail, 10000000)
+    assert.ok(!JSON.stringify(out).includes('"avail":0'), "绝不把数组/进制串报成 0")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("R8-B6 sanitizeProbeError：先打码后截断 + 短 mv_/1_ 不设长度门槛（第八轮）", async () => {
+  const { sanitizeProbeError } = await import("../src/errors.mjs")
+  const cross = "p".repeat(153) + "=" + "mv_" + "a".repeat(30)
+  const s1 = sanitizeProbeError(cross)
+  assert.ok(!s1.includes("mv_aaa"), "跨 160 边界的 mv_ 残段不得泄露")
+  assert.ok(s1.includes("[已脱敏]"), "须打码")
+  const shortMv = "mv_" + "b".repeat(12)
+  assert.ok(!sanitizeProbeError("token=" + shortMv + " rejected").includes(shortMv), "短 mv_ 整体打码")
+  const short1 = "1_" + "d".repeat(16)
+  assert.ok(!sanitizeProbeError("refresh=" + short1).includes(short1), "短 1_ 整体打码")
+  const jwt = ["eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9", "E".repeat(24), "F".repeat(24)].join(".")
+  assert.ok(!sanitizeProbeError(jwt).includes("eyJ0eXAi"), "typ 首 JWT 整条打码")
+  const bearer = "Bearer " + "mv_" + "Z".repeat(40)
+  assert.ok(!sanitizeProbeError(bearer).includes("Z".repeat(40)), "Bearer 长令牌仍覆盖")
+})

@@ -4,7 +4,7 @@ Marvis 生态的**只读诊断工具**插件（magpie tools 插件，契约 §P5
 独立 `package.json`，**不注册任何 provider / auth / chat.headers / hooks / middleware / gateway**，
 因此对聊天请求热路径零影响；工具只在被调用时惰性运行。
 
-当前版本 **0.1.6**（2026-12-11 第七轮自检修复，实测兼容 magpie-marvis 0.9.32/0.9.33）。
+当前版本 **0.1.7**（2026-12-11 第八轮自检修复，实测兼容 magpie-marvis 0.9.33/0.9.34）。
 
 ## 四个工具
 
@@ -84,7 +84,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 测试全程 mock `fetch`、用 `mkdtemp` 造状态文件，绝不发真实上游请求；凭据测试的
 `MAGPIE_CONFIG`/`XDG_CONFIG_HOME` 一律指向临时目录，不读真实 `~/.config/magpie`。
-0.1.6 第七轮修复后实测：80 测试全过、check 41 项全过（0.1.5 第六轮 79/41，0.1.4 第五轮 66/39，0.1.3 第四轮 47 测试 / 37 项）。
+0.1.7 第八轮修复后实测：82 测试全过、check 41 项全过（0.1.6 第七轮 80/41，0.1.5 第六轮 79/41，0.1.4 第五轮 66/39，0.1.3 第四轮 47 测试 / 37 项）。
 历史版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装（由主会话执行）
