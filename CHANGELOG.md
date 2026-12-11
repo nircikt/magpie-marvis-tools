@@ -1,5 +1,25 @@
 # CHANGELOG — magpie-marvis-tools
 
+## 0.1.11 — 2026-12-12
+
+**第十二轮全面自检：T1~T6 严格信封/finiteNum/textOf 硬化，与 provider 0.9.38 同轮同口径**
+
+全量 **123 tests / 123 pass / 0 fail**、check **41/0**。新增 `tests/tools-r12.test.mjs`
+（T1~T7，全离线 mock fetch + mkdtemp 夹具）。
+
+- **T1 probe**：SSE 业务拒绝帧带 model 字段时先判业务码再取 model —— 旧版先正则取
+  model，上游拒绝被报成 ok:true 假 ✓。
+- **T2 probe**：SSE error 信封（无顶层 code）同样判失败，不因带 model 判成功。
+- **T3 probe**：bizCodeOf 拒坏形状 —— `String(code)` 曾让 `[0]`/`["200"]` 冒充成功码。
+- **T4 wallet**：200 + 业务错误码 + data 不得当成功钱包（与 provider usage.mjs 同口径）。
+- **T5 risk**：timing 的 `Number(null/true/[]/" ")` 伪造 0 样本拉低 p50/p95、
+  retryAfter 的 `Number(true)=1` 布尔冒充秒数 —— 全部换严格 finite 解析。
+- **T6 accounts**：`String(object/bool/array)` 曾把坏凭据标 usable/hasKey，accessToken
+  变 `"[object Object]"` 被拿去签名 —— textOf 严格取值，坏形状拒认。
+- **T7**：合法形状回归护栏。
+
+版本兼容口径更新：实测兼容 magpie-marvis 0.9.36/0.9.37/0.9.38。
+
 ## 0.1.10 — 2026-12-11
 
 **第十一轮自检修复：脱敏白名单真正双仓逐字同步 + risk 超龄判据镜像 + probe 死条目/拦截名单 + wallet frozen 两分支一致（与 magpie-marvis 0.9.37 同轮）**
