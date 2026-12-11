@@ -1,12 +1,3 @@
-// errors.mjs —— 错误分类码（wallet / probe 共用口径）
-//
-// 让 agent 区分「要重登」（http_401）与「网络抖动」（net_*）与「取消/预算」（aborted/timeout）。
-// 0.1.3（第四轮审计 B3）：probe 旧版错误全是裸字符串无 code，与 quota 口径不一致；
-//   抽到共享模块，两工具同一判据。
-// 0.1.3（第五轮 B2）：补三盲区——①原生 fetch 网络错是 TypeError("fetch failed")，
-//   errno 在 err.cause.code / err.cause.message（Bun 直接挂 err.code），message 不含 errno；
-//   ②directPost/directFetch 看门狗是中文文案（「TTFB 超时」「connect 超时」「空闲超时」），
-//   旧英文正则漏判；③也读 err.reason（AbortSignal.timeout 的 reason 是 TimeoutError）。
 
 /** 错误分类码：http_<status> / timeout / aborted / net_<errno> / error */
 export function errorCode(err, status) {
@@ -66,17 +57,6 @@ const MODEL_QUALIFIERS = new Set([
   "search", "deep", "think", "plus", "air", "fast", "speed",
 ])
 
-/**
- * 这个长串能不能当「已知模型 id」原样输出？
- *
- * R10：旧版只看前缀（deepseek-/hy3-/gpt-… 一律豁免），于是 `gpt-AAAA…40` 这种
- * 真实令牌只要撞上前缀就整段漏出去。现在改成结构白名单：
- *   ① 首段必须是已知模型族；② 其余每段必须是版本号/纯数字(日期·快照号)/
- *   白名单限定词；③ 总长 ≤ 40。结构外的一律脱敏。
- * 已知实测 id 全部通过：deepseek-v4-1-flash-261017(-antidowngrade)、
- * deepseek-v4-flash-ga-260731、hy3-preview-agent-real、hy4-flash-preview-261017、
- * claude-sonnet-4-6-20261017、gpt-5.4-preview-261017、marvis-image。
- */
 export function isKnownModelId(token) {
   const t = String(token ?? "")
   if (!t || t.length > 40) return false
@@ -87,13 +67,6 @@ export function isKnownModelId(token) {
     isVersionPart(seg, i + 1, parts) || MODEL_QUALIFIERS.has(seg.toLowerCase()))
 }
 
-/** 非 200 响应体可能回显请求头/openid（某些网关会 echo）。
- *  R8-B6（第八轮）：**先打码后截断**（旧版先 slice(0,160) 会把跨边界令牌切成
- *  <20 残段漏码）；mv_/1_ 前缀串不设 20 长度门槛；JWT 整条打码（不限 alg 首）。
- *  R10：长串豁免从「前缀匹配」收紧为结构白名单（见 isKnownModelId）——
- *  `gpt-AAAA…40` 这类前缀撞车不再原样输出；ERR_ 码仍整条可读。
- *  R11-D12：长串匹配类含 `.` —— 含点模型 id（gpt-5.4-2026-01-01-preview）
- *  不再被点切断、点后段独立命中通用门而误脱敏。 */
 export function sanitizeProbeError(raw) {
   return String(raw ?? "")
     .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [已脱敏]")

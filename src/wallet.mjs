@@ -19,7 +19,6 @@ import { marvisModule } from "./marvis-src.mjs"
 import { readMarvisAccounts, filterAccounts } from "./accounts.mjs"
 import { mergeSignal, awaitSignal } from "./signal.mjs"
 import { errorCode, sanitizeProbeError } from "./errors.mjs"
-// R12-T4：200 + 业务错误码 / error 信封不得当成功钱包（与 probe 同一份判据）。
 import { bizCodeOf, hasErrorEnvelope } from "./envelope.mjs"
 
 // R7-T1（第七轮）：缺失 ≠ 0。R8-B1（第八轮）收紧：Number([])=0、Number([5])=5、
@@ -62,12 +61,10 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
   if (picked.length === 0) {
     throw Object.assign(new Error(`没有匹配「${args.account}」的 marvis 账号。`), { status: 400 })
   }
-  // R13-T8：类型守卫 —— 非字符串账号名不得被 String() 强转成 "…" 后静默匹配/发请求。
   if (args.account !== undefined && typeof args.account !== "string") {
     throw Object.assign(new Error("args.account 必须是字符串账号名（可省略）。"), { status: 400 })
   }
 
-  // 0.1.2：预算计时从惰性 import 之前起算（native SDK 加载也吃宿主 55s）
   const startedAt = Date.now()
   // 惰性复用 marvis 的钱包签名 / 直连 fetch / BASE（与 usage.mjs 同一份实现）
   const { businessHeaders } = await marvisModule("src/marvis/protocol.mjs", options, ["businessHeaders"])
@@ -77,8 +74,6 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
 
   const accounts = []
   const pending = []
-  // 0.1.3（B9）：宿主取消与预算耗尽分开报——旧版共用 timedOut，agent 可能把用户取消
-  //   误读成「预算不够」。timedOut 保留为两者的并集（向后兼容）。
   let cancelled = false
   let budgetExhausted = false
   for (const { displayName, acct } of picked) {
@@ -95,18 +90,13 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
       continue
     }
     const body = "{}"
-    // 0.1.2：剩余预算不足一个完整账号窗口时，超时只能算「预算不足、未测」，
-    //   不能记成账号自身 timeout（否则 agent 会建议重登/换号）。
     const budgetClamped = remaining < PER_ACCOUNT_MS
-    // R13-T6/T7：把每账号合并信号提到 try 外 —— 读 body 也要可取消，且 catch 里
-    //   要能按 signal.reason.name 区分「本地 deadline」与「用户取消」。
     const acctSignal = mergeSignal(ctx.abort, Math.min(PER_ACCOUNT_MS, remaining))
     try {
       const res = await directFetch(WALLET_URL, {
         method: "POST",
         headers: businessHeaders(acct, { query: body, method: "POST" }),
         body,
-        // 0.1.2：按剩余预算钳制，绝不让最后一个账号把总时长顶过 45s
         signal: acctSignal,
       })
       // R13-T6：读 body 期间宿主取消 —— 旧版直接 await res.text() 后照常解析成功，
@@ -122,9 +112,6 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
         accounts.push({ displayName, error: `HTTP ${res.status}`, code: `http_${res.status}`, avail: null, total: null, frozen: null })
         continue
       }
-      // R12-T4：旧版只取 JSON.parse(text)?.data —— 上游 200 回
-      //   {code:4100404, msg:"未登录", data:{...}} 时被当成功钱包，agent 读到
-      //   一份「可用额度」而账号其实已失效/被风控。先归一业务码与 error 信封。
       const parsed = JSON.parse(text)
       const biz = bizCodeOf(parsed)
       if (biz !== null) {
@@ -140,9 +127,6 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
         accounts.push({ displayName, error: "返回体没有 data", code: "no_data", avail: null, total: null, frozen: null })
         continue
       }
-      // 0.1.3：缺失字段一律 null，绝不伪造 0（与 usage.mjs「used 缺失≠0」同原则）。
-      //   旧版 finite(...) ?? 0 会把「上游没回 total_tokens」报成 total:0/avail:0，
-      //   agent 误读成「钱包空了/用尽」。avail 只在 total 与 used 都在时才推算。
       const total = finite(data.total_tokens)
       const used = finite(data.used_tokens)
       const frozen = finite(data.frozen_tokens)
@@ -150,12 +134,6 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
       let avail = reportedAvail ?? (total != null && used != null ? Math.max(0, total - used) : null)
       let availSource = reportedAvail != null ? "reported" : avail != null ? "derived" : null
       let assumption = null
-      // 上游同时报 avail/total/used/frozen，且 avail==total-used 时，说明 avail
-      // 明显未扣 frozen（provider usage.mjs 把 frozen 当独立诊断项，不再扣）。
-      // 为免谎报可用额度，保守扣掉 frozen，并把假设写进诊断字段。
-      // R11-D8：derived 分支（无 avail_tokens）同样保守扣 frozen>0 —— 旧版只在
-      //   reported 分支扣，同一份钱包 {total:100,used:10,frozen:5} 带 avail 报 85、
-      //   不带 avail 报 90，口径自相矛盾。现在两分支一致。
       if (
         frozen != null && frozen > 0 && total != null && used != null &&
         (reportedAvail == null || reportedAvail === Math.max(0, total - used))
@@ -173,8 +151,6 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
         accounts.push({ displayName, error: "返回体没有可用钱包字段", code: "no_data", avail: null, total: null, frozen: null })
         continue
       }
-      // R9-B5：成功行带 used（缺失显式 null）——used-only 回包 {used_tokens:"5"} 过
-      //   no_data 门后 avail/total/frozen 全 null，没有 used 字段时 agent 无法与失败区分。
       const row = {
         displayName,
         avail,
@@ -207,8 +183,6 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
         pending.push(displayName)
         continue
       }
-      // 单账号失败不拖死整次查询；错误文案过脱敏闭环（0.1.4 第六轮疑似①：
-      //   异常消息可能回显 Bearer/长 openid；Node24 JSON.parse 错误带原文片段）
       accounts.push({
         displayName,
         error: sanitizeProbeError(err?.message ?? err),

@@ -23,7 +23,6 @@ import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { resolveMarvisRoot } from "./marvis-src.mjs"
-// R12-T5：严格有限数判据（与 wallet/probe 共用）——Number(null/true/[]/"  ") 会伪造 0。
 import { finiteNum } from "./envelope.mjs"
 
 const DEFAULT_COOLDOWN_MS = 1_800_000
@@ -50,7 +49,6 @@ function numEnv(name, fallback) {
   return Number.isFinite(raw) && raw >= 0 ? raw : fallback
 }
 function clampInt(v) {
-  // R12-T5：旧版 Number(v) 让 true→1、[]→0、"  "→0 冒充计数；只认有限 number/十进制串。
   const n = finiteNum(v)
   return n != null && n >= 0 ? Math.trunc(n) : 0
 }
@@ -75,10 +73,6 @@ function readJson(file) {
   }
 }
 
-/** 读熔断状态（v2 多桶 / v1 扁平），归一成桶 map。
- *  R11-D5：lastUpdated 取状态文件 **mtimeMs**（statSync）——provider writeState 从不写
- *  lastUpdated 字段，旧版读 JSON 字段生产恒 null，且 Number(null)=0 过 Number.isFinite
- *  会把「字段缺失」报成 epoch 1970。文件不存在/读不了 → null；守卫只认有限 number。 */
 function readBreakerState(dir) {
   const file = join(dir, "breaker-state.json")
   let lastUpdated = null
@@ -116,10 +110,6 @@ function readBreakerState(dir) {
   return { __meta: { lastUpdated } }
 }
 
-/** 本次冷却的实际时长：优先用落盘事件里的 cooldownMs（breaker.mjs 开闸时已含 ±10% jitter），
- *  没有事件才回落到公式。否则诊断会系统性提前/延后最多 10% 判 half-open。
- *  0.1.3（B6）：返回 source 标明来源——breaker.mjs 重启后故意把 cooldownMs 留 0 重算
- *  jitter，formula 来源的冷却与进程内真实值最多差 ±10%（进程存活期内 event 来源一致）。 */
 function activeCooldownOf(s, base, consecutiveOpens) {
   const events = Array.isArray(s.events) ? s.events : []
   for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -175,7 +165,6 @@ function breakerBuckets(state, nowMs) {
       retryAfterMs,
       reason: typeof s.reason === "string" ? s.reason : "",
       stale: Boolean(s.stale),
-      // 0.1.1：events[] 只给条数，绝不把整个事件环透传进返回值（真实文件里它是体积大头）
       eventsCount: Array.isArray(s.events) ? s.events.length : 0,
     }
   })
@@ -187,8 +176,6 @@ function breakerBuckets(state, nowMs) {
  *  0.1.3（E10）：去掉未使用的 dir 参数。 */
 function transportStatus(options = {}) {
   const marvisRoot = resolveMarvisRoot(options)
-  // 0.1.2：第 3 段与 openclaw.mjs 的 NATIVE_DIR 同源；tools 自有 options.nativeDir
-  //   优先（诊断可指向任意目录，未设时才完全等同 openclaw.mjs 的 env > <marvis根>/native）
   const nativeDir =
     (typeof options?.nativeDir === "string" && options.nativeDir.trim()) ||
     process.env.MARVIS_NATIVE_DIR?.trim() ||
@@ -210,8 +197,6 @@ function transportStatus(options = {}) {
       break
     }
   }
-  // 0.1.2：不 trim —— openclaw.mjs 的 env() 只做 String(v)，" relay " 会被归一到 auto；
-  //   诊断必须与真实行为一致，不能把带空白的配置报成 relay。
   const fileMode = String(cfg.mode ?? "").toLowerCase()
   const envMode = String(process.env.MARVIS_WS_MODE ?? "").toLowerCase()
   const raw = envMode || fileMode
@@ -240,9 +225,6 @@ function transportStatus(options = {}) {
   }
 }
 
-/** 本地 TCP 探针：ws://relay 可达性（只连本机端口，零上游请求）。
- *  0.1.3（D2）：probe 的 WS-only note 承诺「relay 可达性可用 risk_status transport 段查看」，
- *  transport 此前只有配置没有可达性——补上。 */
 async function relayProbe(url, timeoutMs = 800) {
   try {
     const u = new URL(String(url).replace(/^ws/i, "http"))
@@ -265,8 +247,6 @@ async function relayProbe(url, timeoutMs = 800) {
   }
 }
 
-/** 节奏闸参数（0.1.3：注释与实现对齐——本工具只读 env 推导，从不 import pacing.mjs；
- *  默认值跟 pacing.mjs 走：0.9.30 起默认 account。不读进程单例的实时时间轴） */
 function pacingParams() {
   const minMs = numEnv("MARVIS_MIN_REQUEST_INTERVAL_MS", 800)
   const jitterMs = numEnv("MARVIS_REQUEST_JITTER_MS", 400)
@@ -283,9 +263,6 @@ function percentile(sortedAsc, q) {
   return sortedAsc[idx]
 }
 
-/** 0.1.2：从文件尾按 64KB 块倒读最近 limit 条完整行。
- *  字节级累积后再整体解码（Buffer.concat → utf8），避免跨块切断多字节 UTF-8
- *  产生 U+FFFD 静默乱码；返回时间正序的可解析记录数组，坏行/半行跳过。 */
 function tailRecords(file, limit) {
   const out = []
   if (!existsSync(file)) return out
@@ -336,8 +313,6 @@ function tailRecords(file, limit) {
   return out
 }
 
-/** 读 timing.jsonl 最近 limit 条可解析记录，统计 p50/p95/错误分布。
- *  0.1.1：主档不足 limit 时补读滚动档 timing.jsonl.1（刚滚动过不再 sampled 偏少）。 */
 function timingStats(dir, limit) {
   const file = join(dir, "timing.jsonl")
   const empty = {
@@ -351,9 +326,6 @@ function timingStats(dir, limit) {
     if (older.length) recs = older.concat(recs)
   }
   if (recs.length === 0) return empty
-  // R10-S2: only expose risk fields actually present in the timing records.
-  // The current provider requestlog.mjs does NOT write them, so the default is
-  // null (unknown), never a guessed code or retry value.
   const firstPresent = (key, check) => {
     for (let i = recs.length - 1; i >= 0; i -= 1) {
       const v = recs[i]?.[key]
@@ -361,18 +333,12 @@ function timingStats(dir, limit) {
     }
     return null
   }
-  // R12-T5：旧版 Number(r.total_ms) 让 null→0、true→1、[]→0、"  "→0 全部过
-  //   Number.isFinite，伪造出 0 毫秒样本把 p50/p95 拉低（诊断谎报「上游很快」）。
-  //   只认有限 number 或纯十进制串，且耗时不可能为负。
   const msSamples = (key) => recs
     .map((r) => finiteNum(r?.[key]))
     .filter((n) => n != null && n >= 0)
     .sort((a, b) => a - b)
   const totals = msSamples("total_ms")
   const ttfbs = msSamples("ttfb_ms")
-  // 0.1.4（第六轮 T6-3）：计数 map 必须无原型链——普通对象下 err_type="__proto__" 的
-  //   赋值被 Object.prototype 的 setter 吞（计数丢失）、"constructor" 初值是 Object
-  //   函数被字符串拼接（计数污染）。Object.create(null) 让任意 err_type 都是 own 数据键。
   const byType = Object.create(null)
   const byStatus = Object.create(null)
   let errors = 0
@@ -400,8 +366,6 @@ function timingStats(dir, limit) {
     byStatus,
     window: { first: recs[0]?.t ?? null, last: recs[n - 1]?.t ?? null },
     rawRiskCode: firstPresent("rawRiskCode", (v) => typeof v === "string" && Boolean(v)),
-    // R12-T5b：旧版 Number.isFinite(Number(v)) 让 true→1、[]→0、"  "→0 冒充秒数，
-    //   且 firstPresent 返回**原始值**（布尔/数组/空白直接漏进诊断）。改为归一后的有限数。
     retryAfter: (() => {
       for (let i = recs.length - 1; i >= 0; i -= 1) {
         const n = finiteNum(recs[i]?.retryAfter)
@@ -421,10 +385,6 @@ export async function executeRisk(args = {}, ctx = {}, options = {}) {
   if (ctx.abort?.aborted) {
     throw Object.assign(new Error("已取消"), { status: 400, code: "cancelled" })
   }
-  // 0.1.3（A4）：limit 传 null（宿主预校验之外的手工校验）不得被 Number(null)=0 钳成 1
-  //   ——先落默认 50；非法非空值（NaN）才回落默认。
-  // R13-T9：Number(true)=1、Number([1])=1、Number("0x1")=1 都会把坏形状钳成合法样本数
-  //   （采样 1 条被当统计结论）。只认有限 number 或纯十进制串，其余一律默认 50。
   const rawLimit = args.limit
   let n = NaN
   if (typeof rawLimit === "number") n = Number.isFinite(rawLimit) ? rawLimit : NaN
@@ -435,16 +395,10 @@ export async function executeRisk(args = {}, ctx = {}, options = {}) {
   const rawBreakerState = readBreakerState(dir)
   const buckets = breakerBuckets(rawBreakerState, nowMs)
   const open = buckets.filter((b) => b.state === "open")
-  // 0.1.1：共因闸（0.9.26 最关键的语义）——配置 + 全局桶是否已被 trip。
-  //   breaker.mjs 里只有 trip()（跨账号共因）产生的全局冷却带 reason；
-  //   据此判定「全局桶 open（冷却未到期）且 reason 非空」= 共因闸已升级为通道级冷却。
-  //   half-open 表示冷却已到期、breaker 正在放行探测请求，不能再报 tripped。
   const consensusN = intEnv("MARVIS_RISK_CONSENSUS", DEFAULT_CONSENSUS, { allowZero: true })
   const globalBucket = buckets.find((b) => b.bucket === GLOBAL_BUCKET)
   const consensusTripped = Boolean(globalBucket && globalBucket.state === "open" && globalBucket.reason)
   const transport = transportStatus(options)
-  // 0.1.3（D2）：relay 可达性 = 本地 TCP 连 relayUrl 的 host:port（零上游）。
-  //   options.relayProbe === false 可关（测试隔离本机环境）。
   let relayReachable = null
   let relayProbeMs = null
   if (options?.relayProbe !== false) {
@@ -457,8 +411,6 @@ export async function executeRisk(args = {}, ctx = {}, options = {}) {
     network: false,
     dir,
     breaker: {
-      // R10-S2: explicit snapshot semantics. This tool reads a local file once;
-      // it is NOT the live breaker singleton, so the status is intentionally stale.
       source: "breaker_snapshot",
       stale: true,
       lastUpdated: rawBreakerState.__meta?.lastUpdated ?? null,
@@ -491,9 +443,6 @@ export function cooldownGuard(options = {}, openid = "") {
   const dir = stableDir(options)
   const buckets = breakerBuckets(readBreakerState(dir), Date.now())
   const global = buckets.find((b) => b.bucket === GLOBAL_BUCKET)
-  // R9-B1：scope=global 时 openBreaker 把失败开闸写进 "*" 桶且不写 tripReason——
-  //   全局桶 open 即冷却（与 breaker.mjs 语义对齐），不能因缺 reason 放行真实探针；
-  //   account 作用域保持原语义（无 reason 残留已被 readBreakerState 自愈成 closed）。
   if (global && global.state === "open" && (global.reason || riskScope() === "global")) {
     const reason = global.reason
       ? `全局共因闸（${global.reason}）`

@@ -1,14 +1,3 @@
-// envelope.mjs —— 上游业务信封判据（probe / wallet 共用，第十二轮抽出）
-//
-// R12-T3：旧 probe 的 bizCodeOf 用 String(code).trim() 归一 —— `code:[0]` → "0"、
-//   `code:["200"]` → "200" 会被当成成功码，坏形状业务信封冒充成功（与 provider
-//   第十轮 R10-E 修的 Number([])=0 同族，只是换成 String 形态）。现在只认有限
-//   number 或纯十进制数字串；其余形状一律返回 BAD_SHAPE（非 null = 业务失败），
-//   绝不冒充成功。code 缺失（undefined/null）仍返回 null（= 没有业务码，按形状判）。
-//
-// R12-T1/T2：SSE 帧里回显的 model 字段不能当成功证据 —— 必须先判业务拒绝帧
-//   （非成功 code，或 error 信封），再取 model。provider loader 的 R11-A8
-//   （error 信封不受 numericSuccess 豁免）是同一条纪律。
 
 /** 成功码集合（信封 code 的 0/"0"/200/"200"；其余非零 = 业务失败） */
 export const SUCCESS_CODES = new Set(["0", "200"])

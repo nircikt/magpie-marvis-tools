@@ -31,9 +31,6 @@ export function resolveMarvisRoot(options = {}) {
   return root
 }
 
-/** 惰性 import magpie-marvis 的某个模块（相对它根目录的路径，如 src/marvis/protocol.mjs）。
- *  0.1.1：可传 requiredExports 校验导出存在性——marvis 重构改名时给 501 + 缺失清单，
- *  而不是让调用方拿到 undefined 后抛模糊的 TypeError。 */
 export async function marvisModule(relPath, options = {}, requiredExports = []) {
   const root = resolveMarvisRoot(options)
   const file = join(root, relPath)
