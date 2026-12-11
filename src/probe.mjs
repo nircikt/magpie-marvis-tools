@@ -18,7 +18,7 @@
 import { marvisModule } from "./marvis-src.mjs"
 import { readMarvisAccounts, filterAccounts } from "./accounts.mjs"
 import { mergeSignal } from "./signal.mjs"
-import { errorCode } from "./errors.mjs"
+import { errorCode, sanitizeProbeError } from "./errors.mjs"
 import { cooldownGuard } from "./risk.mjs"
 
 const PROBE_TIMEOUT_MS = 45_000
@@ -103,13 +103,8 @@ async function servedModel(fetchImpl, url, headers, slot, signal) {
   return { status: res.status, served: null, error: "流结束但没有读到 model 字段", code: "no_model" }
 }
 
-/** 非 200 响应体可能回显请求头/openid（某些网关会 echo）：截 160 字后再脱敏一道。 */
-function sanitizeProbeError(raw) {
-  return String(raw ?? "")
-    .slice(0, 160)
-    .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [已脱敏]")
-    .replace(/[A-Za-z0-9_\-]{20,}/g, "[已脱敏]")
-}
+/** 非 200 响应体/catch 路径的脱敏：0.1.4（第六轮疑似①）抽到 errors.mjs 共享，
+ *  wallet 的 catch 也过同一份 sanitizeProbeError（截 160 字 + Bearer/长串打码）。 */
 
 /** 第五轮 B2c：probe 失败分类——合并信号的 reason 记录第一触发源：
  *  deadline（AbortSignal.timeout）到期 reason.name==="TimeoutError" → timeout
@@ -250,7 +245,8 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
     r = {
       status: 0,
       served: null,
-      error: String(err?.message ?? err).slice(0, 200),
+      // 0.1.4（第六轮疑似①）：catch 路径也过脱敏——异常消息可能回显 Bearer/长 openid
+      error: sanitizeProbeError(err?.message ?? err),
       code: probeFailureCode(err, signal, ctx.abort),
     }
   }

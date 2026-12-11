@@ -18,7 +18,7 @@
 import { marvisModule } from "./marvis-src.mjs"
 import { readMarvisAccounts, filterAccounts } from "./accounts.mjs"
 import { mergeSignal } from "./signal.mjs"
-import { errorCode } from "./errors.mjs"
+import { errorCode, sanitizeProbeError } from "./errors.mjs"
 
 const finite = (v) => {
   const n = Number(v)
@@ -125,10 +125,11 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
         pending.push(displayName)
         continue
       }
-      // 单账号失败不拖死整次查询；错误文案不含令牌
+      // 单账号失败不拖死整次查询；错误文案过脱敏闭环（0.1.4 第六轮疑似①：
+      //   异常消息可能回显 Bearer/长 openid；Node24 JSON.parse 错误带原文片段）
       accounts.push({
         displayName,
-        error: String(err?.message ?? err).slice(0, 200),
+        error: sanitizeProbeError(err?.message ?? err),
         code,
         avail: null,
         total: null,

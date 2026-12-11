@@ -34,3 +34,14 @@ export function errorCode(err, status) {
   if (m) return `net_${m[0].toLowerCase().replace(/\s+/g, "_")}`
   return "error"
 }
+
+/** 敏感串脱敏（0.1.4 第六轮疑似①：从 probe.mjs 抽到共享模块，wallet/probe 的
+ *  catch 路径同一份闭环）。上游错误体/异常消息可能回显请求头、Bearer 令牌或长
+ *  openid（某些网关会 echo；Node24 JSON.parse 错误还带 ~10 字符原文片段）：
+ *  截 160 字后把 Bearer 串与 ≥20 位字母数字长串一律打码。 */
+export function sanitizeProbeError(raw) {
+  return String(raw ?? "")
+    .slice(0, 160)
+    .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [已脱敏]")
+    .replace(/[A-Za-z0-9_\-]{20,}/g, "[已脱敏]")
+}

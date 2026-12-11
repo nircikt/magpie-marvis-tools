@@ -1,6 +1,6 @@
 {
   "name": "magpie-marvis-tools",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Read-only diagnostics tools for the Marvis ecosystem: per-account token wallet (marvis_quota), offline risk/pacing/timing status with relay reachability (marvis_risk_status), an on-demand served-model probe with breaker cooldown guard (marvis_probe), and a zero-network login-shape self-check (marvis_login_status). Companion to magpie-marvis; never touches the chat request hot path.",
   "type": "module",
   "main": "./index.mjs",

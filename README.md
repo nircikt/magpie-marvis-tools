@@ -4,7 +4,7 @@ Marvis 生态的**只读诊断工具**插件（magpie tools 插件，契约 §P5
 独立 `package.json`，**不注册任何 provider / auth / chat.headers / hooks / middleware / gateway**，
 因此对聊天请求热路径零影响；工具只在被调用时惰性运行。
 
-当前版本 **0.1.4**（2026-12-11 第四轮自检修复，实测兼容 magpie-marvis 0.9.30/0.9.31）。
+当前版本 **0.1.5**（2026-12-11 第六轮自检修复，实测兼容 magpie-marvis 0.9.31/0.9.32）。
 
 ## 四个工具
 
@@ -69,21 +69,22 @@ magpie-marvis-tools/
 │   └── check.mjs         # 交付自检：manifest/图标/契约真值/源码卫生/凭据读序
 └── tests/
     ├── tools-behavior.test.mjs
-    └── tools-r5.test.mjs      # 第五轮审计回归（B1/B2/B3/B9/W1/W6）
+    ├── tools-r5.test.mjs      # 第五轮审计回归（B1/B2/B3/B9/W1/W6）
+    └── tools-r6.test.mjs      # 第六轮自检回归（T6-3/T6-8b/D1-D4/疑似①④）
 ```
 
 ## 运行测试与自检（全离线）
 
 ```powershell
 # $NODE = '<DSH_HOME>\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe'
-& $NODE --test --test-force-exit tests/tools-behavior.test.mjs
+& $NODE --test --test-force-exit tests\*.test.mjs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $NODE scripts/check.mjs
 ```
 
 测试全程 mock `fetch`、用 `mkdtemp` 造状态文件，绝不发真实上游请求；凭据测试的
 `MAGPIE_CONFIG`/`XDG_CONFIG_HOME` 一律指向临时目录，不读真实 `~/.config/magpie`。
-0.1.3 第五轮修复后实测：66 测试全过、check 39 项全过（0.1.3 初版 47 测试 / 37 项）。
+0.1.5 第六轮修复后实测：79 测试全过、check 41 项全过（0.1.4 第五轮 66/39，0.1.3 第四轮 47 测试 / 37 项）。
 历史版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装（由主会话执行）

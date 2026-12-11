@@ -321,7 +321,7 @@ function timingStats(dir, limit) {
   const file = join(dir, "timing.jsonl")
   const empty = {
     sampled: 0, p50_total_ms: null, p95_total_ms: null, p50_ttfb_ms: null, p95_ttfb_ms: null,
-    errors: 0, errorRate: 0, byType: {}, byStatus: {}, window: { first: null, last: null },
+    errors: 0, errorRate: 0, byType: Object.create(null), byStatus: Object.create(null), window: { first: null, last: null },
   }
   if (!existsSync(file)) return empty
   let recs = tailRecords(file, limit)
@@ -332,8 +332,11 @@ function timingStats(dir, limit) {
   if (recs.length === 0) return empty
   const totals = recs.map((r) => Number(r.total_ms)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b)
   const ttfbs = recs.map((r) => Number(r.ttfb_ms)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b)
-  const byType = {}
-  const byStatus = {}
+  // 0.1.4（第六轮 T6-3）：计数 map 必须无原型链——普通对象下 err_type="__proto__" 的
+  //   赋值被 Object.prototype 的 setter 吞（计数丢失）、"constructor" 初值是 Object
+  //   函数被字符串拼接（计数污染）。Object.create(null) 让任意 err_type 都是 own 数据键。
+  const byType = Object.create(null)
+  const byStatus = Object.create(null)
   let errors = 0
   for (const r of recs) {
     const status = Number(r.status) || 0

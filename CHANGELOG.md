@@ -1,5 +1,16 @@
 # CHANGELOG — magpie-marvis-tools
 
+## 0.1.5 — 2026-12-11
+
+**第六轮审计修复（逐项离线复现红→绿，零真实上游请求）：**
+- **T6-3（P3）**：risk.mjs timingStats byType/byStatus 用普通对象当计数 map，err_type=`__proto__` 被 setter 吞、`constructor` 初值是函数被字符串拼接 → 计数丢失/污染。改 Object.create(null)（第五轮 MODEL_ALIASES 原型链 bug 同族，这一处漏修）。
+- **T6-8b（P3）**：index.mjs marvis_quota description 仍写「凭据从工作目录读取」（第五轮 B1 后主口径是配置目录，README 已改 description 漏改，agent 读 description 被误导）→ 改配置目录口径（MAGPIE_CONFIG>XDG_CONFIG_HOME>~/.config/magpie + ctx.directory 优先）。
+- **D1-D4（P3 文档漂移）**：README 当前版本轮次（第四轮→第五轮→收口第六轮）、测试数归属（66/39 归 0.1.4）、测试命令漏 tools-r5/r6（改 tests\*.test.mjs 通配）、marvis-src.mjs 兼容版本文案同步。D1/D2/D4 回归断言改从 package.json 动态取版本（抗未来升级）。
+- **疑似①（加固）**：wallet/probe catch 路径 err.message 未脱敏（Node24 JSON.parse 错误带原文片段）→ sanitizeProbeError 抽到 errors.mjs 共享，wallet/probe catch 均过脱敏闭环。
+- **疑似④（守卫）**：新增跨仓常量对照测试（WS_ONLY_SLOTS import provider 真值、breaker 冷却基数/8h 上限/consensus、pacing 默认），防 provider 改默认值时 tools 测试照绿。
+
+基线 0.1.4（66 测试 / check 39），本轮 +13 条第六轮回归，全量 **79 tests / 79 pass / 0 fail**，check **41/0**（+2：quota description 口径守卫、README 测试命令通配守卫）。实测兼容 magpie-marvis 0.9.31/0.9.32。
+
 ## 0.1.4 — 2026-12-11
 
 **第五轮审计修复（2026-12-11，逐项离线复现确认）：**

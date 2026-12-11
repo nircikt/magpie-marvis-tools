@@ -66,6 +66,15 @@ ok("probe acknowledge const:true", tools.marvis_probe?.args?.properties?.acknowl
 ok("probe force 布尔（冷却强发旗标）", tools.marvis_probe?.args?.properties?.force?.type === "boolean")
 ok("risk limit 1..200", tools.marvis_risk_status?.args?.properties?.limit?.minimum === 1 && tools.marvis_risk_status?.args?.properties?.limit?.maximum === 200)
 ok("工厂返回仅 tool 键（纯 tools 插件）", Object.keys(plugin ?? {}).every((k) => k === "tool"))
+// 0.1.4（第六轮 T6-8b / D3）：description 口径与 README 测试命令守卫
+{
+  const desc = String(tools.marvis_quota?.description ?? "")
+  ok("quota description 配置目录口径（T6-8b：不再误导「工作目录」）",
+    desc.includes("配置目录") && desc.includes("MAGPIE_CONFIG") && !desc.includes("工作目录"))
+  const readmeText = readFileSync(join(ROOT, "README.md"), "utf8")
+  ok("README 测试命令覆盖全部 tests/*.test.mjs（D3）",
+    /--test --test-force-exit tests[\\/]\*\.test\.mjs/.test(readmeText))
+}
 
 // ── ③ 源码卫生：无本机绝对路径 / 无真 token ────────────────────────────────
 function walk(dir) {

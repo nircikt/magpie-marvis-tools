@@ -29,7 +29,8 @@ async function MarvisToolsPlugin(input = {}, options = {}) {
         name: "Marvis Quota",
         description:
           "查询 Marvis 各账号的令牌钱包（可用/总额/冻结），只读上游 /v3/marvis_get_wallet，不写任何配置。" +
-          "凭据从工作目录的 plugin-auth.json 读取；令牌不会出现在返回值或日志里。",
+          "凭据从 magpie 配置目录（MAGPIE_CONFIG>XDG_CONFIG_HOME>~/.config/magpie）的 plugin-auth.json 读取；" +
+          "ctx.directory 含 plugin-auth.json 时优先用之；令牌不会出现在返回值或日志里。",
         args: {
           type: "object",
           properties: {
