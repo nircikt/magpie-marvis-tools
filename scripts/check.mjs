@@ -43,7 +43,7 @@ ok("入口只导出一个工厂", fns.length === 1, `实际 ${fns.length}`)
 const plugin = await entry.MarvisToolsPlugin({}, {})
 const tools = plugin?.tool ?? {}
 const names = Object.keys(tools).sort()
-ok("三个工具齐全", JSON.stringify(names) === JSON.stringify(["marvis_probe", "marvis_quota", "marvis_risk_status"]))
+ok("四个工具齐全", JSON.stringify(names) === JSON.stringify(["marvis_login_status", "marvis_probe", "marvis_quota", "marvis_risk_status"]))
 for (const n of names) {
   const t = tools[n]
   ok(`${n}：name 正则合法`, /^[A-Za-z0-9_-]{1,48}$/.test(n))
@@ -52,6 +52,7 @@ for (const n of names) {
   ok(`${n}：execute 是函数`, typeof t.execute === "function")
 }
 ok("probe acknowledge const:true", tools.marvis_probe?.args?.properties?.acknowledge?.const === true)
+ok("probe force 布尔（冷却强发旗标）", tools.marvis_probe?.args?.properties?.force?.type === "boolean")
 ok("risk limit 1..200", tools.marvis_risk_status?.args?.properties?.limit?.minimum === 1 && tools.marvis_risk_status?.args?.properties?.limit?.maximum === 200)
 ok("工厂返回仅 tool 键（纯 tools 插件）", Object.keys(plugin ?? {}).every((k) => k === "tool"))
 
@@ -93,7 +94,7 @@ try {
   const { list } = readMarvisAccounts(d)
   ok("key 形状账号可读", list.some((a) => a.acct.accessToken === "NEW-TOKEN"))
   ok("老 access 形状兼容可读", list.some((a) => a.acct.accessToken === "OLD-TOKEN"))
-  const both = list.find((a) => a.displayName === "open…45678" || a.acct.openid === "openidBOTH012345678")
+  const both = list.find((a) => a.displayName === "open…5678" || a.acct.openid === "openidBOTH012345678")
   ok("新旧并存时 key 优先（不拿过期 access）", both?.acct.accessToken === "CURRENT")
   ok("credShape/hasRefresh 诊断字段在位", list.every((a) => typeof a.credShape === "string" && typeof a.hasRefresh === "boolean"))
 } finally {

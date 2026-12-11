@@ -1,7 +1,7 @@
 // accounts.mjs —— 从 ctx.directory 的 plugin-auth.json 只读取出 marvis 账号
 //
-// 形状与 magpie-marvis 0.9.27+ 的落库契约一致（dsh-plugin-dev 铁律 5）：
-//   键以 "marvis#" 开头；最终形状 {type:"api", key, refresh?, metadata}；
+// 形状与 magpie-marvis 0.9.28+ 的落库契约一致（BUG #142 实测定案）：
+//   键以 "marvis#" 开头；最终形状 {type:"oauth", key, refresh, metadata}；
 //   老账号（0.9.26 及以前）是 {access, refresh?, metadata}，兼容读取。
 //   v.accountId 是显示名，v.metadata 里有 openid / guid / loginType / nickname。
 //
@@ -73,4 +73,50 @@ export function filterAccounts(list, needle) {
       a.label.toLowerCase().includes(q) ||
       a.acct.openid.toLowerCase().includes(q),
   )
+}
+
+/**
+ * 0.1.3（D1）：读出**全部** marvis# 记录（包括缺凭据/缺 openid 的坏槽），只给形状诊断，
+ * 绝不含令牌本体。服务于「登录态自检」：credShape / hasRefresh / 是否可续期形状 /
+ * 到期时间 / lapsed 标记。expires 归一：<1e11 当秒 epoch（老记录容错），否则毫秒。
+ */
+export function readMarvisRecords(directory) {
+  const dir = String(directory ?? "").trim()
+  const file = dir ? join(dir, "plugin-auth.json") : "plugin-auth.json"
+  if (!dir || !existsSync(file)) return { file, list: [] }
+  let json = null
+  try {
+    json = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""))
+  } catch {
+    return { file, list: [] }
+  }
+  const list = []
+  for (const [key, v] of Object.entries(json ?? {})) {
+    if (!key.startsWith("marvis#") || !v || typeof v !== "object") continue
+    const meta = v.metadata ?? {}
+    const openid = String(meta.openid ?? "")
+    const displayName = String(v.accountId || meta.nickname || "").trim() || maskId(openid) || key
+    const expires = Number(v.expires)
+    const expiresMs =
+      Number.isFinite(expires) && expires > 0
+        ? expires < 1e11
+          ? expires * 1000
+          : expires
+        : null
+    list.push({
+      key,
+      displayName,
+      label: maskId(openid),
+      credShape: String(v.type ?? "unknown"),
+      hasKey: Boolean(String(v.key ?? "").trim()),
+      hasAccess: Boolean(String(v.access ?? "").trim()),
+      hasRefresh: Boolean(String(v.refresh ?? "").trim()),
+      expires: expiresMs,
+      expiresInSec: expiresMs ? Math.round((expiresMs - Date.now()) / 1000) : null,
+      lapsed: Boolean(v.lapsed),
+      openidPresent: Boolean(openid),
+      usable: Boolean((String(v.key ?? "").trim() || String(v.access ?? "").trim()) && openid),
+    })
+  }
+  return { file, list }
 }

@@ -54,7 +54,7 @@ export async function marvisModule(relPath, options = {}, requiredExports = []) 
       new Error(
         `magpie-marvis 模块 ${relPath} 缺少必需导出：${missing.join(", ")}。` +
           `可能是 marvis 版本重构改了导出名——请升级 magpie-marvis-tools 到兼容版本，` +
-          `或用 options.marvisDir 指到兼容的 magpie-marvis（本插件 0.1.1 实测兼容 0.9.27/0.9.28）。`,
+          `或用 options.marvisDir 指到兼容的 magpie-marvis（本插件 0.1.3 实测兼容 0.9.29/0.9.30）。`,
       ),
       { status: 501, requiredExports: missing },
     )

@@ -18,6 +18,8 @@
 //   consensus 段表达 0.9.26 的跨账号共因闸配置与「全局桶是否已被共因闸 trip」。
 
 import { existsSync, readFileSync, openSync, readSync, closeSync, statSync } from "node:fs"
+import { createConnection } from "node:net"
+import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { resolveMarvisRoot } from "./marvis-src.mjs"
@@ -98,16 +100,18 @@ function readBreakerState(dir) {
 }
 
 /** 本次冷却的实际时长：优先用落盘事件里的 cooldownMs（breaker.mjs 开闸时已含 ±10% jitter），
- *  没有事件才回落到公式。否则诊断会系统性提前/延后最多 10% 判 half-open。 */
+ *  没有事件才回落到公式。否则诊断会系统性提前/延后最多 10% 判 half-open。
+ *  0.1.3（B6）：返回 source 标明来源——breaker.mjs 重启后故意把 cooldownMs 留 0 重算
+ *  jitter，formula 来源的冷却与进程内真实值最多差 ±10%（进程存活期内 event 来源一致）。 */
 function activeCooldownOf(s, base, consecutiveOpens) {
   const events = Array.isArray(s.events) ? s.events : []
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const e = events[i]
     if (!e || !["open", "reopen", "cross-account"].includes(e.type)) continue
     const ms = Number(e.cooldownMs)
-    if (Number.isFinite(ms) && ms >= 0) return ms
+    if (Number.isFinite(ms) && ms >= 0) return { ms, source: "event" }
   }
-  return Math.min(base * 2 ** consecutiveOpens, MAX_COOLDOWN_MS)
+  return { ms: Math.min(base * 2 ** consecutiveOpens, MAX_COOLDOWN_MS), source: "formula" }
 }
 
 /** 按 breaker.mjs 的退避公式判定每个桶的状态 */
@@ -125,8 +129,11 @@ function breakerBuckets(state, nowMs) {
     let stateName = "closed"
     let retryAfterMs = 0
     let cooldownMs = 0
+    let cooldownSource = ""
     if (openedAt > 0 && base > 0) {
-      cooldownMs = activeCooldownOf(s, base, consecutiveOpens)
+      const cd = activeCooldownOf(s, base, consecutiveOpens)
+      cooldownMs = cd.ms
+      cooldownSource = cd.source
       const elapsed = nowMs - openedAt
       if (elapsed >= cooldownMs) {
         stateName = "half-open"
@@ -143,6 +150,7 @@ function breakerBuckets(state, nowMs) {
       consecutiveOpens,
       openedAt,
       cooldownMs,
+      cooldownSource,
       retryAfterMs,
       reason: typeof s.reason === "string" ? s.reason : "",
       stale: Boolean(s.stale),
@@ -154,8 +162,9 @@ function breakerBuckets(state, nowMs) {
 
 /** WS 传输模式 + WS-only 预分流开关（照抄 openclaw.mjs / loader.mjs 语义）。
  *  0.1.1：openclaw.json 按 openclaw.mjs fileConfig() 的 4 段优先级解析，
- *  不再只读 stableDir 一段（否则 npm 侧 native/openclaw.json 生效时诊断失真）。 */
-function transportStatus(dir, options = {}) {
+ *  不再只读 stableDir 一段（否则 npm 侧 native/openclaw.json 生效时诊断失真）。
+ *  0.1.3（E10）：去掉未使用的 dir 参数。 */
+function transportStatus(options = {}) {
   const marvisRoot = resolveMarvisRoot(options)
   // 0.1.2：第 3 段与 openclaw.mjs 的 NATIVE_DIR 同源；tools 自有 options.nativeDir
   //   优先（诊断可指向任意目录，未设时才完全等同 openclaw.mjs 的 env > <marvis根>/native）
@@ -210,13 +219,38 @@ function transportStatus(dir, options = {}) {
   }
 }
 
-/** 节奏闸参数（默认值跟 pacing.mjs 走：若 marvis 源码可解析则直接调它的 pacingScope()，
- *  否则用 0.9.26 起的默认 global；只读 env，不读进程单例的实时时间轴） */
+/** 本地 TCP 探针：ws://relay 可达性（只连本机端口，零上游请求）。
+ *  0.1.3（D2）：probe 的 WS-only note 承诺「relay 可达性可用 risk_status transport 段查看」，
+ *  transport 此前只有配置没有可达性——补上。 */
+async function relayProbe(url, timeoutMs = 800) {
+  try {
+    const u = new URL(String(url).replace(/^ws/i, "http"))
+    const host = u.hostname || "127.0.0.1"
+    const port = Number(u.port) || (u.protocol === "https:" ? 443 : 80)
+    const t0 = Date.now()
+    const reachable = await new Promise((resolve) => {
+      const sock = createConnection({ host, port })
+      const done = (v) => {
+        try { sock.destroy() } catch { /* 已关 */ }
+        resolve(v)
+      }
+      sock.setTimeout(timeoutMs, () => done(false))
+      sock.once("connect", () => done(true))
+      sock.once("error", () => done(false))
+    })
+    return { reachable, ms: Date.now() - t0 }
+  } catch {
+    return { reachable: false, ms: 0 }
+  }
+}
+
+/** 节奏闸参数（0.1.3：注释与实现对齐——本工具只读 env 推导，从不 import pacing.mjs；
+ *  默认值跟 pacing.mjs 走：0.9.30 起默认 account。不读进程单例的实时时间轴） */
 function pacingParams() {
   const minMs = numEnv("MARVIS_MIN_REQUEST_INTERVAL_MS", 800)
   const jitterMs = numEnv("MARVIS_REQUEST_JITTER_MS", 400)
   const idleMs = numEnv("MARVIS_PACING_IDLE_MS", minMs * 2)
-  const scope = String(process.env.MARVIS_PACING_SCOPE ?? "").trim().toLowerCase() === "account" ? "account" : "global"
+  const scope = String(process.env.MARVIS_PACING_SCOPE ?? "").trim().toLowerCase() === "global" ? "global" : "account"
   return { minMs, jitterMs, idleMs, scope }
 }
 
@@ -336,7 +370,10 @@ export async function executeRisk(args = {}, ctx = {}, options = {}) {
   if (ctx.abort?.aborted) {
     throw Object.assign(new Error("已取消"), { status: 400, code: "cancelled" })
   }
-  const limit = Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(200, Math.trunc(Number(args.limit)))) : 50
+  // 0.1.3（A4）：limit 传 null（宿主预校验之外的手工校验）不得被 Number(null)=0 钳成 1
+  //   ——先落默认 50；非法非空值（NaN）才回落默认。
+  const n = args.limit == null ? NaN : Number(args.limit)
+  const limit = Number.isFinite(n) && n > 0 ? Math.max(1, Math.min(200, Math.trunc(n))) : 50
   const dir = stableDir(options)
   const nowMs = Date.now()
   const buckets = breakerBuckets(readBreakerState(dir), nowMs)
@@ -348,6 +385,16 @@ export async function executeRisk(args = {}, ctx = {}, options = {}) {
   const consensusN = intEnv("MARVIS_RISK_CONSENSUS", DEFAULT_CONSENSUS, { allowZero: true })
   const globalBucket = buckets.find((b) => b.bucket === GLOBAL_BUCKET)
   const consensusTripped = Boolean(globalBucket && globalBucket.state === "open" && globalBucket.reason)
+  const transport = transportStatus(options)
+  // 0.1.3（D2）：relay 可达性 = 本地 TCP 连 relayUrl 的 host:port（零上游）。
+  //   options.relayProbe === false 可关（测试隔离本机环境）。
+  let relayReachable = null
+  let relayProbeMs = null
+  if (options?.relayProbe !== false) {
+    const probe = await relayProbe(transport.relayUrl)
+    relayReachable = probe.reachable
+    relayProbeMs = probe.ms
+  }
   return {
     source: "local-files",
     network: false,
@@ -367,8 +414,31 @@ export async function executeRisk(args = {}, ctx = {}, options = {}) {
       },
       buckets,
     },
-    transport: transportStatus(dir, options),
+    transport: { ...transport, relayReachable, relayProbeMs },
     pacing: pacingParams(),
     timing: timingStats(dir, limit),
   }
+}
+
+/**
+ * 0.1.3（B1）：probe 冷却护栏——全局共因闸或本账号桶仍在冷却时不放行真实请求
+ * （BUG #7 设备级风控下，风控期继续撞探针只会加重风控）。零网络。
+ * @returns {null | {tripped:true, retryAfterMs:number, reason:string}}
+ */
+export function cooldownGuard(options = {}, openid = "") {
+  const dir = stableDir(options)
+  const buckets = breakerBuckets(readBreakerState(dir), Date.now())
+  const global = buckets.find((b) => b.bucket === GLOBAL_BUCKET)
+  if (global && global.state === "open" && global.reason) {
+    return { tripped: true, retryAfterMs: global.retryAfterMs, reason: `全局共因闸（${global.reason}）` }
+  }
+  // 与 breaker.mjs accountKeyOf 同算法：sha256(openid).slice(0,12)
+  const key = String(openid ?? "").trim()
+    ? createHash("sha256").update(String(openid).trim()).digest("hex").slice(0, 12)
+    : ""
+  const acct = key ? buckets.find((b) => b.bucket === key) : null
+  if (acct && acct.state === "open") {
+    return { tripped: true, retryAfterMs: acct.retryAfterMs, reason: `账号 ${acct.label} 熔断冷却` }
+  }
+  return null
 }

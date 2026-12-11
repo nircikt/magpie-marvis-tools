@@ -17,6 +17,8 @@
 
 import { marvisModule } from "./marvis-src.mjs"
 import { readMarvisAccounts, filterAccounts } from "./accounts.mjs"
+import { mergeSignal } from "./signal.mjs"
+import { errorCode } from "./errors.mjs"
 
 const finite = (v) => {
   const n = Number(v)
@@ -27,33 +29,16 @@ const finite = (v) => {
 const TOTAL_BUDGET_MS = 45_000
 const PER_ACCOUNT_MS = 15_000
 
-/** 合并宿主取消信号与本地超时（Node 24 / Bun 都有 AbortSignal.any） */
-function mergeSignal(abort, timeoutMs) {
-  const deadline = AbortSignal.timeout(timeoutMs)
-  if (abort && typeof AbortSignal.any === "function") return AbortSignal.any([abort, deadline])
-  return abort ?? deadline
-}
-
-/** 错误分类码：让 agent 区分「要重登」与「网络抖动」与「取消/预算」 */
-function errorCode(err, status) {
-  if (Number.isFinite(status) && status >= 400) return `http_${status}`
-  const name = String(err?.name ?? "")
-  const msg = String(err?.message ?? err ?? "")
-  // Node/Bun 的 AbortSignal.timeout 抛 TimeoutError（文案含 timeout），与宿主取消区分。
-  // 注意别把网络码 ETIMEDOUT 误吞成 timeout：只认 TimeoutError / "timed out" 短语。
-  if (name === "TimeoutError" || /\btimed out\b|operation was aborted due to timeout/i.test(msg)) return "timeout"
-  if (name === "AbortError" || /abort/i.test(msg)) return "aborted"
-  const m = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up/i.exec(msg)
-  if (m) return `net_${m[0].toLowerCase().replace(/\s+/g, "_")}`
-  return "error"
-}
-
 /**
  * @param {{account?:string}} args
  * @param {{abort?:AbortSignal, directory?:string}} ctx
  * @param {object} options 合并后的插件选项（marvisDir 等）
  */
 export async function executeQuota(args = {}, ctx = {}, options = {}) {
+  // 0.1.3：入口预检——已取消就零文件读零签名直接退出（与 risk/probe 同口径）
+  if (ctx.abort?.aborted) {
+    throw Object.assign(new Error("已取消"), { status: 400, code: "cancelled" })
+  }
   const { file, list } = readMarvisAccounts(ctx.directory)
   if (list.length === 0) {
     throw Object.assign(
@@ -76,17 +61,20 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
 
   const accounts = []
   const pending = []
-  let timedOut = false
+  // 0.1.3（B9）：宿主取消与预算耗尽分开报——旧版共用 timedOut，agent 可能把用户取消
+  //   误读成「预算不够」。timedOut 保留为两者的并集（向后兼容）。
+  let cancelled = false
+  let budgetExhausted = false
   for (const { displayName, acct } of picked) {
     // 总预算耗尽：剩下的账号不再发请求，记入 pending（部分结果语义）
     const remaining = TOTAL_BUDGET_MS - (Date.now() - startedAt)
     if (remaining <= 0) {
-      timedOut = true
+      budgetExhausted = true
       pending.push(displayName)
       continue
     }
     if (ctx.abort?.aborted) {
-      timedOut = true
+      cancelled = true
       pending.push(displayName)
       continue
     }
@@ -112,19 +100,28 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
         accounts.push({ displayName, error: "返回体没有 data", code: "no_data", avail: null, total: null, frozen: null })
         continue
       }
-      const total = finite(data.total_tokens) ?? 0
-      const used = finite(data.used_tokens) ?? 0
-      const avail = finite(data.avail_tokens) ?? Math.max(0, total - used)
-      const frozen = finite(data.frozen_tokens) ?? 0
-      accounts.push({ displayName, avail, total, frozen })
+      // 0.1.3：缺失字段一律 null，绝不伪造 0（与 usage.mjs「used 缺失≠0」同原则）。
+      //   旧版 finite(...) ?? 0 会把「上游没回 total_tokens」报成 total:0/avail:0，
+      //   agent 误读成「钱包空了/用尽」。avail 只在 total 与 used 都在时才推算。
+      const total = finite(data.total_tokens)
+      const used = finite(data.used_tokens)
+      const frozen = finite(data.frozen_tokens)
+      const avail = finite(data.avail_tokens) ?? (total != null && used != null ? Math.max(0, total - used) : null)
+      if (total == null && used == null && avail == null && frozen == null) {
+        accounts.push({ displayName, error: "返回体没有可用钱包字段", code: "no_data", avail: null, total: null, frozen: null })
+        continue
+      }
+      accounts.push({ displayName, avail, total: total ?? null, frozen: frozen ?? null })
     } catch (err) {
       const code = errorCode(err)
       // 预算钳制导致的超时 / 宿主取消：账号没拿到公平探测窗口，进 pending。
-      if (
-        (budgetClamped && code === "timeout") ||
-        (ctx.abort?.aborted && (code === "timeout" || code === "aborted"))
-      ) {
-        timedOut = true
+      if (budgetClamped && code === "timeout") {
+        budgetExhausted = true
+        pending.push(displayName)
+        continue
+      }
+      if (ctx.abort?.aborted && (code === "timeout" || code === "aborted")) {
+        cancelled = true
         pending.push(displayName)
         continue
       }
@@ -139,10 +136,13 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
       })
     }
   }
+  const timedOut = cancelled || budgetExhausted
   return {
     source: "marvis_get_wallet",
     count: accounts.length,
     accounts,
     ...(timedOut ? { timedOut: true, pending } : {}),
+    ...(cancelled ? { cancelled: true } : {}),
+    ...(budgetExhausted ? { budgetExhausted: true } : {}),
   }
 }

@@ -7,23 +7,37 @@
 //   判定只认响应体 model（旧快照名不固定），与声明值 expectedServedModel(slot) 比对。
 //
 // ⚠ 每次调用消耗一次**真实上游请求**：args.acknowledge 必须为 true（调用方确认）。
+// ⚠ 0.1.3 冷却护栏（B1）：熔断器（全局共因闸或本账号桶）冷却中默认拒发真实请求
+//   ——BUG #7 设备级风控下继续撞探针只会加重风控。args.force:true 才放行。
 // ⚠ WS-only 槽（claude-sonnet-4-6 / claude-opus-4-6 / gpt-5.4）直连 HTTP 必 400 4130001，
 //   本工具对它们**不发直连请求**，直接返回「需走 PC 客户端 WS relay 探针」的说明，
 //   避免白耗一次必败请求（与 loader 的 WS-only 预分流同口径）。
-// ⚠ ctx.abort（宿主 55s）透传；本地超时 45s（< 55s 硬限）。令牌不进返回值/日志。
+// ⚠ ctx.abort（宿主 55s）透传；本地预算 45s（< 55s 硬限），0.1.3 起计时从惰性 import
+//   之前起算（imports + uskey 签名也吃预算）。令牌不进返回值/日志。
 
 import { marvisModule } from "./marvis-src.mjs"
 import { readMarvisAccounts, filterAccounts } from "./accounts.mjs"
+import { mergeSignal } from "./signal.mjs"
+import { errorCode } from "./errors.mjs"
+import { cooldownGuard } from "./risk.mjs"
 
 const PROBE_TIMEOUT_MS = 45_000
 
-function mergeSignal(abort, timeoutMs) {
-  const deadline = AbortSignal.timeout(timeoutMs)
-  if (abort && typeof AbortSignal.any === "function") return AbortSignal.any([abort, deadline])
-  return abort ?? deadline
+/** 上游业务码成功集合（信封 code 的 0/"0"/200/"200"；其余非零 = 业务失败） */
+const SUCCESS_CODES = new Set(["0", "200"])
+/** 非 200 一律业务失败；200 信封按此判 */
+function bizCodeOf(j) {
+  if (!j || typeof j !== "object") return null
+  const c = j.code ?? j.error_code
+  if (c === undefined || c === null) return null
+  const s = String(c).trim()
+  return SUCCESS_CODES.has(s) ? null : s
 }
 
-/** 读流式首帧里的 model 字段（移植自 probe-served-model.mjs，读到即取消，不读完整条流） */
+/** 读流式首帧里的 model 字段（读到即取消，不读完整条流）。
+ *  0.1.3（A3）：200 + JSON 业务信封不再当流扫——风控信封 {code:4100404,...} 里的
+ *  "model" 字段会误导成「被路由到了别的快照」。分路：content-type json 或 body 以
+ *  { 开头 → 整体解析归一业务码；SSE 才扫 data:/model；无 model 的 200 给明确错误码。 */
 async function servedModel(fetchImpl, url, headers, slot, signal) {
   const res = await fetchImpl(url, {
     method: "POST",
@@ -31,7 +45,11 @@ async function servedModel(fetchImpl, url, headers, slot, signal) {
     body: JSON.stringify({ model: slot, stream: true, max_tokens: 8, messages: [{ role: "user", content: "hi" }] }),
     signal,
   })
-  if (!res.ok) return { status: res.status, served: null, error: sanitizeProbeError(await res.text()) }
+  if (!res.ok) {
+    return { status: res.status, served: null, error: sanitizeProbeError(await res.text()), code: `http_${res.status}` }
+  }
+  const ct = String(res.headers?.get?.("content-type") ?? "")
+  let isJson = /json/i.test(ct)
   const reader = res.body?.getReader()
   const decoder = new TextDecoder()
   let text = ""
@@ -40,6 +58,12 @@ async function servedModel(fetchImpl, url, headers, slot, signal) {
       const { done, value } = await reader.read()
       if (done) break
       text += decoder.decode(value, { stream: true })
+      // content-type 撒谎/缺失时按 body 形状兜底判定 JSON（业务信封不保证 SSE）
+      if (!isJson && /^\s*\{/.test(text)) isJson = true
+      if (isJson) {
+        if (text.length >= 65536) break // JSON 体上限 64KB，防超大错误体
+        continue
+      }
       // 0.1.2：必须等到**完整值 + 闭引号**才取消。只匹配开引号会在 TCP/TLS 分片
       // 恰好切断 model 值时提前 break，提取失败 served=null，白耗一次真实请求。
       if (/"model"\s*:\s*"[^"]+"/.test(text)) break
@@ -47,8 +71,36 @@ async function servedModel(fetchImpl, url, headers, slot, signal) {
   } finally {
     await reader?.cancel().catch(() => {})
   }
+  if (isJson) {
+    let j = null
+    try { j = JSON.parse(text) } catch { /* 截断/不可解析 → 落无 model 错误 */ }
+    const biz = bizCodeOf(j)
+    if (biz !== null) {
+      return { status: 200, served: null, error: sanitizeProbeError(text), code: `http_200_biz_${biz}` }
+    }
+    const served = typeof j?.model === "string" && j.model ? j.model : null
+    if (served) return { status: 200, served, error: null }
+    return {
+      status: 200,
+      served: null,
+      error: "上游 200 但响应体里没有 model 字段（空成功信封或不可解析）",
+      code: "empty_success_envelope",
+    }
+  }
   const served = (/"model"\s*:\s*"([^"]+)"/.exec(text) ?? [])[1] ?? null
-  return { status: res.status, served, error: null }
+  if (served) return { status: res.status, served, error: null }
+  // 流里没读到 model：先看是否 data: 业务拒绝帧（非零 code 且无 choices）
+  for (const line of text.split("\n")) {
+    const m = /^data:\s*(\{.*\})\s*$/.exec(line.trim())
+    if (!m) continue
+    let j = null
+    try { j = JSON.parse(m[1]) } catch { continue }
+    const biz = bizCodeOf(j)
+    if (biz !== null && !Array.isArray(j?.choices)) {
+      return { status: 200, served: null, error: sanitizeProbeError(m[1]), code: `http_200_biz_${biz}` }
+    }
+  }
+  return { status: res.status, served: null, error: "流结束但没有读到 model 字段", code: "no_model" }
 }
 
 /** 非 200 响应体可能回显请求头/openid（某些网关会 echo）：截 160 字后再脱敏一道。 */
@@ -75,6 +127,12 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
   if (!model) {
     throw Object.assign(new Error("缺少要探测的模型名（args.model）。"), { status: 400 })
   }
+  // 0.1.3（B4）：入口预检——已取消就零签名零请求直接退出
+  if (ctx.abort?.aborted) {
+    throw Object.assign(new Error("已取消"), { status: 400, code: "cancelled" })
+  }
+  // 0.1.3（B2）：预算从惰性 import 之前起算（imports + uskey 现签也吃宿主 55s）
+  const startedAt = Date.now()
 
   const { BASE_V1, DISPLAY_BY_SLOT, expectedServedModel, canonicalModelId, isWsOnlySlot } =
     await marvisModule("src/context.mjs", options, ["BASE_V1", "DISPLAY_BY_SLOT", "expectedServedModel", "canonicalModelId", "isWsOnlySlot"])
@@ -93,7 +151,7 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
         `「${slot}」是 WS-only 槽位，只在 Marvis PC 客户端的 WS relay 通道（ws://127.0.0.1:10123/）存在，` +
         `直连 HTTP 必 400 4130001 无效模型 id。本工具不发必败的直连请求。` +
         `要探它：启动并登录 Marvis PC 客户端，走 relay 通道（loader 的 WS-only 预分流会自动经 relay 探针 + mode:relay 透传）；` +
-        `relay 可达性可用 marvis_risk_status 的 transport 段查看。`,
+        `relay 可达性可用 marvis_risk_status 的 transport 段（relayReachable）查看。`,
     }
   }
 
@@ -108,20 +166,68 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
   }
   const chosen = picked[0]
 
-  const { llmHeaders } = await marvisModule("src/marvis/protocol.mjs", options, ["llmHeaders"])
-  const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
-  const headers = await llmHeaders(chosen.acct, { model: slot, scene: "agent_chat", agentTag: "main" })
   // 0.1.1：只有 TABLE 里的已知槽才有声明值可比。未知槽（canonicalModelId 原样返回、
   // 不在 DISPLAY_BY_SLOT）declared=null，此时 ok 必须是 null（无从判定），
   // 绝不能退化成「有 served 就算 ok=true」——那会把上游任意快照静默判成 ✓。
   const known = slot in DISPLAY_BY_SLOT
   const declared = known ? expectedServedModel(slot) : null
 
+  // 0.1.3（B1）：熔断冷却中默认拒发真实请求（force:true 才放行）
+  if (args.force !== true) {
+    const guard = cooldownGuard(options, chosen.acct.openid)
+    if (guard) {
+      return {
+        model,
+        slot,
+        account: chosen.displayName,
+        wsOnly: false,
+        declared,
+        served: null,
+        status: 0,
+        ok: null,
+        blocked: "cooldown",
+        code: "breaker_cooldown",
+        retryAfterMs: guard.retryAfterMs,
+        error: null,
+        note:
+          `熔断冷却中（${guard.reason}），已拒发真实探针避免加重风控（设备级风控在身时继续撞只会更糟）。` +
+          `约 ${Math.ceil(guard.retryAfterMs / 1000)}s 后冷却到期；确要强发请带 force:true（不建议）。`,
+      }
+    }
+  }
+
+  const { llmHeaders } = await marvisModule("src/marvis/protocol.mjs", options, ["llmHeaders"])
+  // 0.1.3：默认走 marvis 的 node:https 强制直连（directPost），不再用 globalThis.fetch。
+  //   宿主是 Bun 且带 HTTPS_PROXY（每次 plugin on 日志可见），Bun 的全局 fetch 会把请求
+  //   交给代理——clash 没开时探针 ECONNRESET，而 provider 补全（directPost）照常。
+  //   探针是一次真实补全请求，必须与主路径同链路（directnet.mjs 已实测记录该失败形态）。
+  //   options.fetch 仍可注入（测试 mock）；directPost 的类 Response 提供 ok/status/body/text。
+  const { directPost } = await marvisModule("src/marvis/directnet.mjs", options, ["directPost"])
+  const fetchImpl = typeof options?.fetch === "function" ? options.fetch : directPost
+  const headers = await llmHeaders(chosen.acct, { model: slot, scene: "agent_chat", agentTag: "main" })
+
+  // 0.1.3（B2）：剩余预算不足就不发（imports + 签名吃掉的余量要 accounting）
+  const remaining = PROBE_TIMEOUT_MS - (Date.now() - startedAt)
+  if (remaining <= 500) {
+    return {
+      model, slot, account: chosen.displayName, wsOnly: false, declared,
+      served: null, status: 0, ok: null, code: "budget_exhausted",
+      error: null,
+      note: `本地预算已耗尽（imports/签名耗时 ${Date.now() - startedAt}ms ≥ 45s），未发真实请求。`,
+    }
+  }
+
   let r
   try {
-    r = await servedModel(fetchImpl, `${BASE_V1}/chat/completions`, headers, slot, mergeSignal(ctx.abort, PROBE_TIMEOUT_MS))
+    r = await servedModel(fetchImpl, `${BASE_V1}/chat/completions`, headers, slot, mergeSignal(ctx.abort, remaining))
   } catch (err) {
-    r = { status: 0, served: null, error: String(err?.message ?? err).slice(0, 200) }
+    // 0.1.3（B3）：错误分类码与 quota 同口径（http_*/timeout/aborted/net_*/error）
+    r = {
+      status: 0,
+      served: null,
+      error: String(err?.message ?? err).slice(0, 200),
+      code: ctx.abort?.aborted ? "aborted" : errorCode(err),
+    }
   }
   const ok = declared === null ? null : Boolean(r.served) && r.served === declared
   return {
@@ -134,6 +240,7 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
     status: r.status,
     ok,
     error: r.error,
+    ...(r.code ? { code: r.code } : {}),
     ...(declared === null && r.served
       ? { note: `「${slot}」不在已知槽位表里，没有声明值可比对（ok=null）。served=${r.served} 仅供参考；要探已知槽请用 main-auto / deepseek-v4-pro-external 等注册表槽位名。` }
       : {}),

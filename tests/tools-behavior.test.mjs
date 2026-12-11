@@ -58,13 +58,13 @@ function mockFetch(handler) {
 }
 
 // ───────────────────────── ① 入口形状 + args schema ─────────────────────────
-test("入口只导出一个函数，且返回 {tool:{marvis_quota,marvis_risk_status,marvis_probe}}", async () => {
+test("入口只导出一个函数，且返回 {tool:{marvis_quota,marvis_risk_status,marvis_probe,marvis_login_status}}", async () => {
   const fns = Object.values(entry).filter((v) => typeof v === "function")
   assert.equal(fns.length, 1, "入口必须只导出一个工厂（多导出会被当第二个插件）")
   const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
   assert.ok(plugin && plugin.tool && typeof plugin.tool === "object", "返回 {tool:{...}}")
   const names = Object.keys(plugin.tool).sort()
-  assert.deepEqual(names, ["marvis_probe", "marvis_quota", "marvis_risk_status"])
+  assert.deepEqual(names, ["marvis_login_status", "marvis_probe", "marvis_quota", "marvis_risk_status"])
   for (const name of names) {
     const t = plugin.tool[name]
     assert.equal(typeof t.description, "string", `${name} 要有 description`)
@@ -241,7 +241,7 @@ test("marvis_risk_status：熔断桶状态/退避 + 模式/preskip + 节奏 + ti
   assert.equal(out.transport.wsOnlyPreskip, true, "默认开启 WS-only 预分流")
   assert.deepEqual(out.transport.wsOnlySlots, ["claude-sonnet-4-6", "claude-opus-4-6", "gpt-5.4"])
 
-  assert.deepEqual(out.pacing, { minMs: 800, jitterMs: 400, idleMs: 1600, scope: "global" })
+  assert.deepEqual(out.pacing, { minMs: 800, jitterMs: 400, idleMs: 1600, scope: "account" })
 
   assert.equal(out.timing.sampled, 50, "只取最近 50 条")
   assert.equal(out.timing.p50_total_ms, 35, "最近 50 条 total 11..60 的 p50")
@@ -353,25 +353,34 @@ test("marvis_probe：WS-only 槽不发直连请求，返回 relay 探针说明",
   assert.equal(fetchImpl.calls.length, 0, "WS-only 槽不得白耗一次必败直连")
 })
 
-test("marvis_probe：ctx.abort 透传 —— 已取消的 signal 会传给 fetch", async () => {
+test("marvis_probe：ctx.abort 预取消 → 入口拒绝（零签名零请求），signal 仍会合并进 fetch", async () => {
   const dir = tmpDir("probe5")
   writeProbeAuth(dir)
   let seenSignal = null
+  let calls = 0
   const fetchImpl = mockFetch(async (url, init) => {
+    calls += 1
     seenSignal = init?.signal
     throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" })
   })
   const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT, fetch: fetchImpl })
   const ctrl = new AbortController()
   ctrl.abort()
-  const out = await plugin.tool.marvis_probe.execute({ model: "main-auto", acknowledge: true }, { directory: dir, abort: ctrl.signal })
+  // 0.1.3（B4）：入口预检——预取消直接拒绝，不签名不出网
+  await assert.rejects(
+    plugin.tool.marvis_probe.execute({ model: "main-auto", acknowledge: true }, { directory: dir, abort: ctrl.signal }),
+    (e) => e.code === "cancelled" && e.status === 400,
+  )
+  assert.equal(calls, 0, "预取消零请求")
+  // 未预取消的正常取消路径：signal 仍合并透传（合并层回归）
+  const live = new AbortController()
+  await plugin.tool.marvis_probe.execute({ model: "main-auto", acknowledge: true }, { directory: dir, abort: live.signal })
+    .catch(() => {})
   assert.ok(seenSignal, "fetch 收到 signal")
-  assert.equal(seenSignal.aborted, true, "宿主 AbortSignal 已透传并合并")
-  assert.equal(out.status, 0)
-  assert.match(String(out.error ?? ""), /abort/i)
+  assert.equal(seenSignal.aborted, false, "未取消时 signal 合并后未触发")
 })
 
-test("marvis_quota：ctx.abort 已取消 → 零请求 + timedOut/pending（0.1.1 预算语义）", async () => {
+test("marvis_quota：ctx.abort 预取消 → 入口拒绝零请求（0.1.3 入口预检）", async () => {
   const dir = tmpDir("quota-abort")
   writeAuth(dir, { "marvis#q": { accountId: "Q", access: "TOKEN-q", metadata: { openid: "openidQ" } } })
   let calls = 0
@@ -384,10 +393,11 @@ test("marvis_quota：ctx.abort 已取消 → 零请求 + timedOut/pending（0.1.
     const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
     const ctrl = new AbortController()
     ctrl.abort()
-    const out = await plugin.tool.marvis_quota.execute({}, { directory: dir, abort: ctrl.signal })
+    await assert.rejects(
+      plugin.tool.marvis_quota.execute({}, { directory: dir, abort: ctrl.signal }),
+      (e) => e.code === "cancelled" && e.status === 400,
+    )
     assert.equal(calls, 0, "已取消的信号：不再白耗上游请求")
-    assert.equal(out.timedOut, true)
-    assert.deepEqual(out.pending, ["Q"])
   } finally {
     globalThis.fetch = realFetch
   }
@@ -828,4 +838,330 @@ test("marvis_risk_status：timing 多块尾倒读不切断中文 UTF-8（B6）",
   assert.equal(out.timing.sampled, 200)
   assert.equal(out.timing.byType["中文错误"], 200, "跨 64KB 块的多字节字符不得变 U+FFFD")
   assert.ok(!JSON.stringify(out).includes("\uFFFD"), "返回值无乱码替换符")
+})
+
+// ───────────────────────── ⑥ 0.1.3 回归（第四轮审计修复项）────────────────────────
+test("marvis_quota：上游缺字段一律 null，绝不伪造 0；全缺 → no_data（C1）", async () => {
+  const dir = tmpDir("quota-missing-fields")
+  writeAuth(dir, {
+    "marvis#partial": { accountId: "Partial", access: "TOKEN-p", metadata: { openid: "openidP" } },
+    "marvis#empty": { accountId: "Empty", access: "TOKEN-e", metadata: { openid: "openidE" } },
+  })
+  const realFetch = globalThis.fetch
+  let n = 0
+  globalThis.fetch = mockFetch(async () => {
+    n += 1
+    // 第一个账号只回 total/used（缺 avail/frozen）；第二个 data 里没有任何钱包字段
+    const data = n === 1 ? { total_tokens: "100", used_tokens: "40" } : {}
+    return { ok: true, status: 200, text: async () => JSON.stringify({ data }) }
+  })
+  try {
+    const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
+    const out = await plugin.tool.marvis_quota.execute({}, { directory: dir })
+    const partial = out.accounts.find((a) => a.displayName === "Partial")
+    const empty = out.accounts.find((a) => a.displayName === "Empty")
+    assert.equal(partial.total, 100)
+    assert.equal(partial.avail, 60, "avail 缺失但 total/used 都在 → 推算 100-40")
+    assert.equal(partial.frozen, null, "frozen 缺失 → null，不是 0")
+    assert.equal(empty.code, "no_data", "没有任何钱包字段 → no_data")
+    assert.equal(empty.total, null)
+    assert.equal(empty.avail, null)
+    assert.ok(!JSON.stringify(out).includes('"total":0'), "不得把缺失报成 total:0")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("marvis_probe：默认走 directPost 强制直连，不吃宿主代理的全局 fetch（C2）", async () => {
+  const dir = tmpDir("probe-default-transport")
+  writeProbeAuth(dir)
+  // 造一个最小 marvis 桩目录：directnet.directPost 记录调用，context/protocol 给探针所需导出
+  const stub = tmpDir("probe-stub-marvis")
+  mkdirSync(join(stub, "src", "marvis"), { recursive: true })
+  writeFileSync(join(stub, "src", "context.mjs"),
+    `export const BASE_V1="https://stub.example/v1";
+     export const DISPLAY_BY_SLOT={"main-auto":"deepseek-v4-1-flash-261017"};
+     export const expectedServedModel=()=>"deepseek-v4-1-flash-261017";
+     export const canonicalModelId=(m)=>m;
+     export const isWsOnlySlot=()=>false;`, "utf8")
+  writeFileSync(join(stub, "src", "marvis", "protocol.mjs"),
+    `export const llmHeaders=async()=>({});`, "utf8")
+  writeFileSync(join(stub, "src", "marvis", "directnet.mjs"),
+    `export const directPost=(url,opts)=>{ globalThis.__directPostCalls=(globalThis.__directPostCalls??0)+1;
+       const chunks=[new TextEncoder().encode('data: {"model":"deepseek-v4-1-flash-261017"}\\n\\n')];let i=0;
+       return Promise.resolve({ok:true,status:200,
+         body:{getReader:()=>({read:async()=>(i<chunks.length?{done:false,value:chunks[i++]}:{done:true}),cancel:async()=>{}})},
+         text:async()=>""});};`, "utf8")
+  const realFetch = globalThis.fetch
+  let globalCalls = 0
+  globalThis.__directPostCalls = 0
+  globalThis.fetch = async () => { globalCalls += 1; throw new Error("全局 fetch 不应被探针使用") }
+  try {
+    // 不注入 options.fetch → 必须落到 directPost
+    const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: stub })
+    const out = await plugin.tool.marvis_probe.execute({ model: "main-auto", acknowledge: true }, { directory: dir })
+    assert.equal(globalThis.__directPostCalls, 1, "默认传输必须是 directPost（强制直连）")
+    assert.equal(globalCalls, 0, "不得走吃代理的全局 fetch")
+    assert.equal(out.served, "deepseek-v4-1-flash-261017")
+    assert.equal(out.ok, true)
+  } finally {
+    globalThis.fetch = realFetch
+    delete globalThis.__directPostCalls
+  }
+})
+
+// ───────────────────────── ⑦ 0.1.3 第四轮审计修复回归 ─────────────────────────
+
+/** JSON 体 mock（content-type 可选）：probe 的 A3 回归用 */
+function jsonResponse(obj, contentType) {
+  const chunks = [new TextEncoder().encode(JSON.stringify(obj))]
+  let i = 0
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (String(k).toLowerCase() === "content-type" ? (contentType ?? "application/json") : null) },
+    body: {
+      getReader: () => ({
+        read: async () => (i < chunks.length ? { done: false, value: chunks[i++] } : { done: true }),
+        cancel: async () => {},
+      }),
+    },
+    text: async () => JSON.stringify(obj),
+  }
+}
+
+/** 最小 marvis 桩目录（probe 各回归共用）：context/protocol/directnet 齐备 */
+function stubMarvisDir(tag, { directPostImpl } = {}) {
+  const stub = tmpDir(`stub-${tag}`)
+  mkdirSync(join(stub, "src", "marvis"), { recursive: true })
+  writeFileSync(join(stub, "src", "context.mjs"),
+    `export const BASE_V1="https://stub.example/v1";
+     export const DISPLAY_BY_SLOT={"main-auto":"deepseek-v4-1-flash-261017"};
+     export const expectedServedModel=()=>"deepseek-v4-1-flash-261017";
+     export const canonicalModelId=(m)=>m;
+     export const isWsOnlySlot=()=>false;`, "utf8")
+  writeFileSync(join(stub, "src", "marvis", "protocol.mjs"),
+    `globalThis.__llmHeaderCalls=(globalThis.__llmHeaderCalls??0)+1;
+     export const llmHeaders=async()=>({});`, "utf8")
+  writeFileSync(join(stub, "src", "marvis", "directnet.mjs"),
+    `globalThis.__directPostCalls=(globalThis.__directPostCalls??0)+1;
+     export const directPost=${directPostImpl ?? "async()=>{throw new Error('directPost 不应被调用')}"};`, "utf8")
+  return stub
+}
+
+test("marvis_probe：200+JSON 业务信封按业务码归一，不再把信封里的 model 误读成快照（A3）", async () => {
+  const dir = tmpDir("probe-biz-envelope")
+  writeProbeAuth(dir)
+  const stub = stubMarvisDir("biz")
+  const plugin = await entry.MarvisToolsPlugin({}, {
+    marvisDir: stub,
+    fetch: async () => jsonResponse({ code: 4100404, message: "risk control", model: "main-auto" }),
+  })
+  const out = await plugin.tool.marvis_probe.execute({ model: "main-auto", acknowledge: true }, { directory: dir })
+  assert.equal(out.served, null, "业务信封里的 model 字段不得当 served")
+  assert.equal(out.code, "http_200_biz_4100404", "200 业务码要有 code 分类")
+  assert.equal(out.ok, false)
+  assert.ok(!JSON.stringify(out).includes("被路由到了别的快照"), "风控不得误诊成快照降级")
+  assert.ok(String(out.error).includes("risk") || String(out.error).includes("4100404"))
+})
+
+test("marvis_probe：200 JSON 完成体里的 model 合法提取；无 model 给 empty_success_envelope（A3）", async () => {
+  const dir = tmpDir("probe-json-ok")
+  writeProbeAuth(dir)
+  const stub = stubMarvisDir("jsonok")
+  const plugin1 = await entry.MarvisToolsPlugin({}, {
+    marvisDir: stub,
+    fetch: async () => jsonResponse({ model: "deepseek-v4-1-flash-261017", choices: [{ message: { content: "hi" } }] }),
+  })
+  const okOut = await plugin1.tool.marvis_probe.execute({ model: "main-auto", acknowledge: true }, { directory: dir })
+  assert.equal(okOut.served, "deepseek-v4-1-flash-261017")
+  assert.equal(okOut.ok, true)
+
+  const plugin2 = await entry.MarvisToolsPlugin({}, {
+    marvisDir: stub,
+    fetch: async () => jsonResponse({ code: 0, choices: [] }),
+  })
+  const emptyOut = await plugin2.tool.marvis_probe.execute({ model: "main-auto", acknowledge: true }, { directory: dir })
+  assert.equal(emptyOut.served, null)
+  assert.equal(emptyOut.code, "empty_success_envelope")
+  assert.equal(emptyOut.ok, false)
+})
+
+test("marvis_probe：熔断冷却中默认拒发，force:true 才放行（B1）", async () => {
+  const dir = tmpDir("probe-cooldown")
+  writeProbeAuth(dir)
+  const stub = stubMarvisDir("cooldown")
+  const breakerDir = tmpDir("probe-breaker")
+  const now = Date.now()
+  writeRisk(breakerDir, {
+    breaker: {
+      version: 2,
+      accounts: {
+        "*": { consecutiveOpens: 1, openedAt: now - 60_000, failures: 9, reason: "cross-account", label: "全局" },
+      },
+    },
+  })
+  const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: stub, nativeDir: breakerDir })
+  globalThis.__directPostCalls = 0
+  try {
+    const blocked = await plugin.tool.marvis_probe.execute({ model: "main-auto", acknowledge: true }, { directory: dir })
+    assert.equal(blocked.blocked, "cooldown", "冷却中要拒发")
+    assert.equal(blocked.code, "breaker_cooldown")
+    assert.equal(blocked.ok, null)
+    assert.ok(blocked.retryAfterMs > 0)
+    assert.equal(globalThis.__directPostCalls ?? 0, 0, "拒发时零真实请求")
+
+    const forced = await entry.MarvisToolsPlugin({}, {
+      marvisDir: stub,
+      nativeDir: breakerDir,
+      fetch: async () => jsonResponse({ model: "deepseek-v4-1-flash-261017", choices: [] }),
+    })
+    const out = await forced.tool.marvis_probe.execute({ model: "main-auto", acknowledge: true, force: true }, { directory: dir })
+    assert.equal(out.served, "deepseek-v4-1-flash-261017", "force:true 放行")
+    assert.equal(out.blocked, undefined)
+  } finally {
+    delete globalThis.__directPostCalls
+  }
+})
+
+test("marvis_probe：入口已取消零签名零请求（B4）；错误带分类码（B3）", async () => {
+  const dir = tmpDir("probe-precancel")
+  writeProbeAuth(dir)
+  const stub = stubMarvisDir("precancel")
+  const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: stub })
+  const ctl = new AbortController()
+  ctl.abort()
+  globalThis.__llmHeaderCalls = 0
+  try {
+    await assert.rejects(
+      plugin.tool.marvis_probe.execute({ model: "main-auto", acknowledge: true }, { directory: dir, abort: ctl.signal }),
+      (e) => e.code === "cancelled",
+    )
+    assert.equal(globalThis.__llmHeaderCalls ?? 0, 0, "取消后不得做 uskey 签名")
+
+    const failing = await entry.MarvisToolsPlugin({}, {
+      marvisDir: stub,
+      fetch: async () => { throw new Error("connect ECONNRESET") },
+    })
+    const out = await failing.tool.marvis_probe.execute({ model: "main-auto", acknowledge: true }, { directory: dir })
+    assert.equal(out.code, "net_econnreset", "网络错误要有 net_* 分类码")
+  } finally {
+    delete globalThis.__llmHeaderCalls
+  }
+})
+
+test("marvis_quota：宿主取消进 cancelled 且 timedOut 仍为真（B9 向后兼容）", async () => {
+  const dir = tmpDir("quota-cancelled")
+  writeAuth(dir, {
+    "marvis#a": { accountId: "A", access: "TOKEN-a", metadata: { openid: "openidA1" } },
+    "marvis#b": { accountId: "B", access: "TOKEN-b", metadata: { openid: "openidB1" } },
+  })
+  const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
+  const ctl = new AbortController()
+  // 完全预取消：入口直接拒绝（与 risk/probe 同口径）
+  ctl.abort()
+  await assert.rejects(
+    plugin.tool.marvis_quota.execute({}, { directory: dir, abort: ctl.signal }),
+    (e) => e.code === "cancelled",
+  )
+  // 中途取消：第一个账号请求在飞时取消 → cancelled 标志 + pending，timedOut 兼容真
+  const ctl2 = new AbortController()
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => new Promise((resolve, reject) => {
+    const t = setTimeout(() => resolve({ ok: true, status: 200, text: async () => JSON.stringify({ data: { total_tokens: "1", used_tokens: "0" } }) }), 5000)
+    init.signal?.addEventListener("abort", () => {
+      clearTimeout(t)
+      reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }))
+    }, { once: true })
+  })
+  try {
+    const pending = plugin.tool.marvis_quota.execute({}, { directory: dir, abort: ctl2.signal })
+    setTimeout(() => ctl2.abort(), 80)
+    const out = await pending
+    assert.equal(out.timedOut, true)
+    assert.equal(out.cancelled, true, "取消要有独立 cancelled 标志")
+    assert.equal(out.budgetExhausted, undefined, "取消不是预算耗尽")
+    assert.deepEqual(out.pending.sort(), ["A", "B"])
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("mergeSignal：无 AbortSignal.any 时兜底不丢 deadline 也不丢宿主取消（B5）", async () => {
+  const { mergeSignal } = await import("../src/signal.mjs")
+  const savedAny = AbortSignal.any
+  delete AbortSignal.any
+  try {
+    const ctl = new AbortController()
+    const s1 = mergeSignal(ctl.signal, 60_000)
+    ctl.abort()
+    assert.equal(s1.aborted, true, "宿主取消要透传")
+
+    const s2 = mergeSignal(undefined, 40)
+    await new Promise((r) => setTimeout(r, 120))
+    assert.equal(s2.aborted, true, "deadline 在无 any() 兜底下仍要触发")
+  } finally {
+    AbortSignal.any = savedAny
+  }
+})
+
+test("marvis_risk_status：limit:null 回默认 50 不被钳成 1（A4）", async () => {
+  const dir = tmpDir("risk-limit-null")
+  const lines = Array.from({ length: 60 }, (_, k) =>
+    JSON.stringify({ t: `2026-12-11T0${k % 10}:00:00Z`, model: "main-auto", status: 200, total_ms: k, ttfb_ms: k }))
+  writeRisk(dir, { timingLines: lines })
+  const plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir, relayProbe: false })
+  const out = await plugin.tool.marvis_risk_status.execute({ limit: null }, {})
+  assert.equal(out.timing.sampled, 50, "null → 默认 50")
+  const out2 = await plugin.tool.marvis_risk_status.execute({ limit: 5 }, {})
+  assert.equal(out2.timing.sampled, 5)
+})
+
+test("marvis_risk_status：transport 带 relayReachable 本机 TCP 探测（D2）+ 桶带 cooldownSource（B6）", async () => {
+  const dir = tmpDir("risk-relay")
+  const now = Date.now()
+  writeRisk(dir, {
+    breaker: {
+      version: 2,
+      accounts: { aaa: { consecutiveOpens: 0, openedAt: now - 60_000, failures: 5, label: "AA" } },
+    },
+  })
+  process.env.MARVIS_WS_URL = "ws://127.0.0.1:1/" // 不可达端口，确定 false
+  try {
+    const plugin = await entry.MarvisToolsPlugin({}, { nativeDir: dir })
+    const out = await plugin.tool.marvis_risk_status.execute({}, {})
+    assert.equal(out.transport.relayReachable, false, "关着的端口必须 false")
+    assert.equal(typeof out.transport.relayProbeMs, "number")
+    const bucket = out.breaker.buckets.find((b) => b.bucket === "aaa")
+    assert.equal(bucket.state, "open")
+    assert.ok(["event", "formula"].includes(bucket.cooldownSource), "冷却来源要标 event/formula")
+  } finally {
+    delete process.env.MARVIS_WS_URL
+  }
+})
+
+test("marvis_login_status：形状诊断零网络，令牌绝不外泄（D1）", async () => {
+  const dir = tmpDir("login-status")
+  writeAuth(dir, {
+    "marvis#good": { type: "oauth", key: "REAL-TOKEN-KEY", refresh: "REFRESH-XYZ", expires: Date.now() + 3600_000, accountId: "Good", metadata: { openid: "openidGOOD12345", guid: "g" } },
+    "marvis#apiref": { type: "api", key: "API-TOKEN", refresh: "r2", expires: Date.now() + 7200_000, accountId: "ApiRef", metadata: { openid: "openidAPI123456", guid: "g" } },
+    "marvis#broken": { type: "oauth", accountId: "Broken", metadata: {} },
+  })
+  const plugin = await entry.MarvisToolsPlugin({}, { marvisDir: MARVIS_ROOT })
+  const out = await plugin.tool.marvis_login_status.execute({}, { directory: dir })
+  assert.equal(out.network, false)
+  assert.equal(out.count, 3)
+  assert.equal(out.usableCount, 2)
+  const good = out.accounts.find((a) => a.displayName === "Good")
+  assert.equal(good.credShape, "oauth")
+  assert.equal(good.hasRefresh, true)
+  assert.ok(good.expiresInSec > 0)
+  assert.ok(good.hints.some((h) => h.includes("可续期形状正常")))
+  const apiRef = out.accounts.find((a) => a.displayName === "ApiRef")
+  assert.ok(apiRef.hints.some((h) => h.includes("不对 api 记录调度")), "api+refresh 要给 BUG #142 提示")
+  const broken = out.accounts.find((a) => a.displayName === "Broken")
+  assert.equal(broken.usable, false)
+  assert.ok(broken.hints.some((h) => h.includes("不可用")))
+  const dumped = JSON.stringify(out)
+  assert.ok(!dumped.includes("REAL-TOKEN-KEY") && !dumped.includes("API-TOKEN") && !dumped.includes("REFRESH-XYZ"), "令牌绝不进返回值")
 })
