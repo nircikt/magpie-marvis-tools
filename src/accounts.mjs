@@ -63,7 +63,8 @@ export function readMarvisAccounts(directory) {
   }
   const list = []
   for (const [key, v] of Object.entries(json ?? {})) {
-    if (!key.startsWith("marvis#") || !v || typeof v !== "object") continue
+    // R11-D11：裸 "marvis" 键也认（magpie 重写 auth 后可能落裸键；bench / probe-served-model 同款）
+    if (!(key === "marvis" || key.startsWith("marvis#")) || !v || typeof v !== "object") continue
     const meta = v.metadata ?? {}
     const openid = String(meta.openid ?? "")
     // key 优先（0.1.1）：现行令牌在顶层 key；老账号只有 access 时兼容回退。
@@ -117,7 +118,8 @@ export function readMarvisRecords(directory) {
   }
   const list = []
   for (const [key, v] of Object.entries(json ?? {})) {
-    if (!key.startsWith("marvis#") || !v || typeof v !== "object") continue
+    // R11-D11：裸 "marvis" 键也认（magpie 重写 auth 后可能落裸键；bench / probe-served-model 同款）
+    if (!(key === "marvis" || key.startsWith("marvis#")) || !v || typeof v !== "object") continue
     const meta = v.metadata ?? {}
     const openid = String(meta.openid ?? "")
     // 第五轮 B9：openid 空时回退 key 区分坏槽；R9-B4：回退必须走 maskId(key 去前缀)，

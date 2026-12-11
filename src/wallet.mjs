@@ -123,15 +123,21 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
       // 上游同时报 avail/total/used/frozen，且 avail==total-used 时，说明 avail
       // 明显未扣 frozen（provider usage.mjs 把 frozen 当独立诊断项，不再扣）。
       // 为免谎报可用额度，保守扣掉 frozen，并把假设写进诊断字段。
+      // R11-D8：derived 分支（无 avail_tokens）同样保守扣 frozen>0 —— 旧版只在
+      //   reported 分支扣，同一份钱包 {total:100,used:10,frozen:5} 带 avail 报 85、
+      //   不带 avail 报 90，口径自相矛盾。现在两分支一致。
       if (
-        frozen != null && frozen > 0 && reportedAvail != null &&
-        total != null && used != null && reportedAvail === Math.max(0, total - used)
+        frozen != null && frozen > 0 && total != null && used != null &&
+        (reportedAvail == null || reportedAvail === Math.max(0, total - used))
       ) {
-        avail = Math.max(0, reportedAvail - frozen)
+        const base = reportedAvail ?? Math.max(0, total - used)
+        avail = Math.max(0, base - frozen)
         availSource = "derived_minus_frozen"
-        assumption =
-          `upstream avail_tokens=${reportedAvail} equals total-used and frozen_tokens=${frozen}; ` +
-          "reported avail appears to exclude frozen, so it was deducted conservatively."
+        assumption = reportedAvail != null
+          ? `upstream avail_tokens=${reportedAvail} equals total-used and frozen_tokens=${frozen}; ` +
+            "reported avail appears to exclude frozen, so it was deducted conservatively."
+          : `upstream did not report avail_tokens; derived total-used=${Math.max(0, total - used)} and frozen_tokens=${frozen}; ` +
+            "derived avail appears to exclude frozen, so it was deducted conservatively."
       }
       if (total == null && used == null && avail == null && frozen == null) {
         accounts.push({ displayName, error: "返回体没有可用钱包字段", code: "no_data", avail: null, total: null, frozen: null })

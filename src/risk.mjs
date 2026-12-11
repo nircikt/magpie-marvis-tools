@@ -26,6 +26,10 @@ import { resolveMarvisRoot } from "./marvis-src.mjs"
 
 const DEFAULT_COOLDOWN_MS = 1_800_000
 const MAX_COOLDOWN_MS = 8 * 60 * 60 * 1_000
+// R11-D3：照抄 breaker.mjs JITTER_RATIO —— 冷却封顶 8h 后再叠 ±10% jitter，实际最长
+//   8.8h。超龄判据必须含 jitter 上限（breaker loadState 同款），否则 8h~8.8h 之间
+//   tools 误报 closed、cooldownGuard 放行真实探针（provider 仍保留冷却）。
+const JITTER_RATIO = 0.1
 const CLOCK_SKEW_MS = 5 * 60 * 1_000
 const GLOBAL_BUCKET = "*"
 // WS-only 槽位（照抄 context.mjs WS_ONLY_SLOTS）：直连 HTTP 必 400 4130001，只走 WS relay
@@ -68,12 +72,21 @@ function readJson(file) {
   }
 }
 
-/** 读熔断状态（v2 多桶 / v1 扁平），归一成桶 map */
+/** 读熔断状态（v2 多桶 / v1 扁平），归一成桶 map。
+ *  R11-D5：lastUpdated 取状态文件 **mtimeMs**（statSync）——provider writeState 从不写
+ *  lastUpdated 字段，旧版读 JSON 字段生产恒 null，且 Number(null)=0 过 Number.isFinite
+ *  会把「字段缺失」报成 epoch 1970。文件不存在/读不了 → null；守卫只认有限 number。 */
 function readBreakerState(dir) {
-  const data = readJson(join(dir, "breaker-state.json"))
-  if (!data || typeof data !== "object") return { __meta: { lastUpdated: null } }
+  const file = join(dir, "breaker-state.json")
+  let lastUpdated = null
+  try {
+    const m = statSync(file).mtimeMs
+    if (typeof m === "number" && Number.isFinite(m)) lastUpdated = m
+  } catch { /* 文件不存在/读不了 → null */ }
+  const data = readJson(file)
+  if (!data || typeof data !== "object") return { __meta: { lastUpdated } }
   if (data.version === 2 && data.accounts && typeof data.accounts === "object") {
-    const out = { __meta: { lastUpdated: Number.isFinite(Number(data.lastUpdated)) ? Number(data.lastUpdated) : null } }
+    const out = { __meta: { lastUpdated } }
     for (const [k, v] of Object.entries(data.accounts)) {
       if (!v || typeof v !== "object") continue
       // 0.1.2：照抄 breaker.mjs 0.8.1 自愈——account 作用域下无 reason 的全局桶
@@ -88,7 +101,7 @@ function readBreakerState(dir) {
   }
   if ("consecutiveOpens" in data || "openedAt" in data || "failures" in data) {
     return {
-      __meta: { lastUpdated: Number.isFinite(Number(data.lastUpdated)) ? Number(data.lastUpdated) : null },
+      __meta: { lastUpdated },
       [GLOBAL_BUCKET]: {
         consecutiveOpens: clampInt(data.consecutiveOpens),
         openedAt: Number.isFinite(Number(data.openedAt)) ? Number(data.openedAt) : 0,
@@ -97,7 +110,7 @@ function readBreakerState(dir) {
       },
     }
   }
-  return { __meta: { lastUpdated: null } }
+  return { __meta: { lastUpdated } }
 }
 
 /** 本次冷却的实际时长：优先用落盘事件里的 cooldownMs（breaker.mjs 开闸时已含 ±10% jitter），
@@ -124,10 +137,12 @@ function breakerBuckets(state, nowMs) {
     const consecutiveOpens = clampInt(s.consecutiveOpens)
     const failures = clampInt(s.failures)
     let openedAt = clampInt(s.openedAt)
-    // 时钟偏移 / 超龄 / v1 残留：忽略活跃冷却，只保留诊断计数（与 breaker.mjs 同语义）
+    // 时钟偏移 / 超龄 / v1 残留：忽略活跃冷却，只保留诊断计数（与 breaker.mjs 同语义）。
+    // R11-D3：超龄上限含 jitter（MAX_COOLDOWN_MS*(1+JITTER_RATIO)=8.8h），镜像 breaker
+    //   loadState 的 C6-9 判据——旧版 age>8h 把 8h~8.8h 的活跃冷却误判成超龄丢弃。
     if (openedAt > 0) {
       const age = nowMs - openedAt
-      if (age < -CLOCK_SKEW_MS || age > MAX_COOLDOWN_MS || s.v1) openedAt = 0
+      if (age < -CLOCK_SKEW_MS || age > MAX_COOLDOWN_MS * (1 + JITTER_RATIO) || s.v1) openedAt = 0
     }
     let stateName = "closed"
     let retryAfterMs = 0

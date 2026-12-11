@@ -5,7 +5,7 @@
 
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -100,7 +100,9 @@ test("R10-S2: riskStatus breaker section has source/stale/lastUpdated, no invent
   const out = await plugin.tool.marvis_risk_status.execute({}, {})
   assert.equal(out.breaker.source, "breaker_snapshot")
   assert.equal(out.breaker.stale, true, "snapshot is not live breaker state")
-  assert.equal(out.breaker.lastUpdated, now - 1000, "lastUpdated read from breaker-state.json")
+  // R11-D5: lastUpdated is the state file mtimeMs (provider writeState never writes the
+  // JSON lastUpdated field; the old JSON-field read was production-null / Number(null)=0).
+  assert.equal(out.breaker.lastUpdated, statSync(join(dir, "breaker-state.json")).mtimeMs, "lastUpdated = breaker-state.json mtimeMs")
   assert.equal(out.breaker.rawRiskCode, undefined, "no timing risk code fabricated")
   assert.equal(out.breaker.retryAfter, undefined, "no invented retryAfter field")
 

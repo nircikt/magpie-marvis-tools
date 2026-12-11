@@ -25,14 +25,18 @@ const PROBE_TIMEOUT_MS = 45_000
 
 /**
  * R10-S4：gateway / legacy-only 槽位声明。provider src/context.mjs 的 TABLE 没列
- * flash-external / hy3 / venus-vision-llm 等网关槽，这些槽位不能当 unknown 蒙混。
- * 键是 provider canonicalModelId 之后的槽名；值来源：flash-external / hy3 取
- * gateway/models.json aliases 的 name（上游响应体应回的 model），venus-vision-llm
- * 取 provider context.mjs 注释记载的实测回显（→ default）。
+ * flash-external / venus-vision-llm 等网关槽，这些槽位不能当 unknown 蒙混。
+ * 键是 provider canonicalModelId **之后**的槽名（executeProbe 先归一再查表）：
+ *   · deepseek-v4-flash-external / venus-vision-llm 不在 TABLE/别名表，归一后原样
+ *     保留，命中本表；值来源：flash-external 取 gateway/models.json aliases 的 name
+ *     （上游响应体应回的 model），venus-vision-llm 取 provider context.mjs 注释记载
+ *     的实测回显（→ default）。
+ * R11-D6：删除死条目 "hy3":"hy3" —— canonicalModelId("hy3") 经 LEGACY_DISPLAY_ALIASES
+ *   归一成 hy3-preview-agent-real（在 TABLE，declared=hy4-flash），永远先命中 TABLE，
+ *   本表的 hy3 键不可达；旧注释「键是 canonicalModelId 之后的槽名」与 hy3 条目自相矛盾。
  */
 const GATEWAY_LEGACY_DECLARED = Object.freeze({
   "deepseek-v4-flash-external": "deepseek-v4-flash-202605",
-  hy3: "hy3",
   "venus-vision-llm": "default",
 })
 
@@ -162,8 +166,11 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
   // 0.1.3（B2）：预算从惰性 import 之前起算（imports + uskey 现签也吃宿主 55s）
   const startedAt = Date.now()
 
-  const { BASE_V1, DISPLAY_BY_SLOT, expectedServedModel, canonicalModelId, isWsOnlySlot } =
-    await marvisModule("src/context.mjs", options, ["BASE_V1", "DISPLAY_BY_SLOT", "expectedServedModel", "canonicalModelId", "isWsOnlySlot"])
+  const contextMod = await marvisModule("src/context.mjs", options, ["BASE_V1", "DISPLAY_BY_SLOT", "expectedServedModel", "canonicalModelId", "isWsOnlySlot"])
+  const { BASE_V1, DISPLAY_BY_SLOT, expectedServedModel, canonicalModelId, isWsOnlySlot } = contextMod
+  // R11-D7：isUnavailableModel 是 provider 的本地拦截名单（kimi-k2.5 等已确认持续失败）。
+  //   不进 requiredExports——老 provider 无此导出时保持可探（不 501），契约不变。
+  const isUnavailableModel = typeof contextMod.isUnavailableModel === "function" ? contextMod.isUnavailableModel : null
   const slot0 = canonicalModelId(model)
   // 0.1.3（第五轮 B3）：原型链守卫——canonicalModelId("toString"/"constructor") 经
   //   MODEL_ALIASES[id] 命中 Object.prototype 返回函数/对象；JSON.stringify({model:fn})
@@ -192,6 +199,28 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
         `直连 HTTP 必 400 4130001 无效模型 id。本工具不发必败的直连请求。` +
         `要探它：启动并登录 Marvis PC 客户端，走 relay 通道（loader 的 WS-only 预分流会自动经 relay 探针 + mode:relay 透传）；` +
         `relay 可达性可用 marvis_risk_status 的 transport 段（relayReachable）查看。`,
+    }
+  }
+
+  // R11-D7：已确认持续失败的模型（provider UNAVAILABLE_MODEL_IDS）零请求短路——与
+  //   WS-only 预分流同口径：必败请求不发上游（设备级风控在身时白撞只会加重）。
+  //   provider loader 的本地拦截同源；这里在账号读取之前返回，零签名零请求。
+  if (isUnavailableModel && isUnavailableModel(slot)) {
+    const { declared, declaredReason } = declaredSlot(slot, DISPLAY_BY_SLOT, expectedServedModel)
+    return {
+      model,
+      slot,
+      wsOnly: false,
+      served: null,
+      declared,
+      declaredReason,
+      status: 0,
+      ok: null,
+      code: "unavailable_model",
+      note:
+        `「${slot}」在 provider 的本地不可用名单（UNAVAILABLE_MODEL_IDS，已确认两条通道都持续失败）里，` +
+        `loader 会本地拦截、不发上游。本工具同口径零请求短路，不白耗一次必败探针。` +
+        `要确认上游状态，等 provider 更新名单后再探。`,
     }
   }
 

@@ -1,5 +1,52 @@
 # CHANGELOG — magpie-marvis-tools
 
+## 0.1.10 — 2026-12-11
+
+**第十一轮自检修复：脱敏白名单真正双仓逐字同步 + risk 超龄判据镜像 + probe 死条目/拦截名单 + wallet frozen 两分支一致（与 magpie-marvis 0.9.37 同轮）**
+
+基线 0.1.9（97 测试），本轮 +14 条第十一轮回归（`tests/tools-r11.test.mjs`），
+全量 **111 tests / 111 pass / 0 fail**，check **41/0**。实测兼容 magpie-marvis 0.9.35/0.9.36/0.9.37。
+provider 侧同轮修复见 magpie-marvis 0.9.37（五域 46 项确认、修 44 项）。
+
+- **D-1/D-12（P2/P3，双仓同步声明兑现）**：0.1.9 声称「脱敏豁免收紧（双仓同步）」，实际 tools
+  仍是前缀正则（`/i` 使 `[a-z0-9]` 也吃大写），没有 `isKnownModelId` —— `claude-<32个a>`、
+  `deepseek-v4-<32hex>`、`gpt-5-<60个a>`、`ERR_<50个A>`、`Err_<24个a>` 原样泄漏；反向过脱敏
+  `qwen3-max-2026-01-01-preview`、`deepseek-v5-flash-261017`。含点模型 id
+  `gpt-5.4-2026-01-01-preview` 两仓都被长串门切断误脱敏。本轮把 provider 的结构白名单
+  （`isKnownModelId` + `MODEL_FAMILY`/`MODEL_VERSION_SEG`/`MODEL_QUALIFIERS` + `sanitizeProbeError`）
+  **逐字移植**，长串匹配类加入 `.`，`ERR_` 统一 `/^ERR_[A-Z0-9_]{2,40}$/`（大小写敏感）。
+  EOL 归一后两块 **2981 字符逐字一致**（脚本比对 true）；跨仓电池补 lowercase junk / >40 /
+  ERR_ 边界 / 含点日期向量。
+- **D-3（P2）**：risk 超龄判据 `age > MAX_COOLDOWN_MS`（8h）与 provider breaker 的
+  `MAX_COOLDOWN_MS * (1 + JITTER_RATIO)`（8.8h，C6-9 起）漂移 —— openedAt 年龄 ∈ (8h, 8.8h]
+  时 provider 仍 open/half-open，tools 报 closed 且 `cooldownGuard=null`（护栏放行真实请求）。
+  镜像 `JITTER_RATIO=0.1`，补判据级镜像测试（不再只锁常量）。
+- **D-5（P3）**：`lastUpdated` 生产恒 null（provider `writeState` 从不写该字段），且
+  `Number(null)=0` 让夹具里的 null 穿透成 epoch 1970。改取状态文件 `statSync().mtimeMs` +
+  `Number.isFinite` 守卫（文件不存在 → null），三处 `__meta` 同步；R10-S2 断言随之更新。
+- **D-6（P3）**：`GATEWAY_LEGACY_DECLARED.hy3` 死条目 —— `canonicalModelId` 先把 hy3 归一成
+  `hy3-preview-agent-real`，永远命中 TABLE（declared=hy4-flash），映射不可达且注释与事实相反。
+  删除死条目（保留 flash-external→deepseek-v4-flash-202605、venus-vision-llm→default 两条已核对映射），
+  补真实 provider context 用例（旧 stub `canonicalModelId=(m)=>m` 掩盖漂移）。
+- **D-7（P3）**：probe 不查 `isUnavailableModel` —— kimi-k2.5（已确认持续失败）仍发真实必败请求，
+  与 WS-only 零请求短路的设计自相矛盾。补零请求短路 `code:"unavailable_model"`；
+  可选读 `contextMod.isUnavailableModel`，**不进 requiredExports**（老 provider 不 501）。
+- **D-8（P3）**：wallet frozen 口径自相矛盾 —— reported 分支（avail==total-used 且 frozen>0）
+  保守扣 frozen，derived 分支（无 avail_tokens）不扣，同一钱包少一个字段差 5。两分支统一
+  `base = reportedAvail ?? max(0, total-used)` 后保守扣 frozen>0，derived 分支补 assumption 文案。
+  （与 provider usage.mjs「frozen 独立诊断不扣」的跨仓差异是有文档的设计选择，未动 provider。）
+- **D-11（P3）**：裸 `marvis` 账号键 bench 认、tools 不认（同一份凭据三种结论）。
+  `accounts.mjs` 两处统一 `key === "marvis" || key.startsWith("marvis#")`。
+- **D-2/D-4/D-9/D-10（provider scripts 侧，同轮）**：doctor 对合法 HTTP 直连配置不再 exit 1
+  （非网关生产时探针失败降 info）、非法 `MARVIS_WS_URL` 报「relay 端点非法」而非让用户启动 PC 客户端；
+  check.mjs registry package/name 弱断言收紧（漂移副本由放行转红）；bench `--levels` 正整数校验
+  否则 exit 2、relay 标签端点取真实 `openclawStatus().url`。
+
+### 记录不改（本轮审计确认）
+- wallet/probe 的 finite 归一化与 provider `usage.mjs` 逐字一致（脚本比对 true），未动。
+- frozen 的跨仓口径差异（provider 按上报原值、tools 保守扣减）是有意分歧，双方注释互认，未动。
+- `marvisModule` requiredExports 契约（context/protocol/directnet）在 0.9.37 全部命中，未扩。
+
 ## 0.1.9 — 2026-12-11
 
 **第十轮自检修复：脱敏豁免收紧（双仓同步）+ risk 快照诚实标注 + wallet frozen 语义 + probe 声明映射（与 magpie-marvis 0.9.36 同轮）**
