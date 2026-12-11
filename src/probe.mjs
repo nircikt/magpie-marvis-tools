@@ -20,6 +20,9 @@ import { readMarvisAccounts, filterAccounts } from "./accounts.mjs"
 import { mergeSignal } from "./signal.mjs"
 import { errorCode, sanitizeProbeError } from "./errors.mjs"
 import { cooldownGuard } from "./risk.mjs"
+// R12-T1/T2/T3：业务码 / error 信封判据与 wallet 共用（envelope.mjs）。
+//   旧版 String(code) 让 [0]/["200"] 冒充成功码；SSE 拒绝帧回显的 model 不得当成功证据。
+import { bizCodeOf, hasErrorEnvelope } from "./envelope.mjs"
 
 const PROBE_TIMEOUT_MS = 45_000
 
@@ -50,16 +53,7 @@ function declaredSlot(slot, displayBySlot, expectedServedModel) {
   return { declared: null, declaredReason: "unknown_slot_not_in_provider_TABLE_or_gateway_mapping" }
 }
 
-/** 上游业务码成功集合（信封 code 的 0/"0"/200/"200"；其余非零 = 业务失败） */
-const SUCCESS_CODES = new Set(["0", "200"])
-/** 非 200 一律业务失败；200 信封按此判 */
-function bizCodeOf(j) {
-  if (!j || typeof j !== "object") return null
-  const c = j.code ?? j.error_code
-  if (c === undefined || c === null) return null
-  const s = String(c).trim()
-  return SUCCESS_CODES.has(s) ? null : s
-}
+/** 上游业务码 / error 信封判据见顶部 envelope.mjs 导入（第十二轮抽出，与 wallet 共用）。 */
 
 /** 读流式首帧里的 model 字段（读到即取消，不读完整条流）。
  *  0.1.3（A3）：200 + JSON 业务信封不再当流扫——风控信封 {code:4100404,...} 里的
@@ -105,6 +99,10 @@ async function servedModel(fetchImpl, url, headers, slot, signal) {
     if (biz !== null) {
       return { status: 200, served: null, error: sanitizeProbeError(text), code: `http_200_biz_${biz}` }
     }
+    // R12-T2：无顶层 code 的 error 信封同样是失败（不得因带 model 判成功）
+    if (hasErrorEnvelope(j)) {
+      return { status: 200, served: null, error: sanitizeProbeError(text), code: "http_200_error_envelope" }
+    }
     const served = typeof j?.model === "string" && j.model ? j.model : null
     if (served) return { status: 200, served, error: null }
     return {
@@ -114,9 +112,9 @@ async function servedModel(fetchImpl, url, headers, slot, signal) {
       code: "empty_success_envelope",
     }
   }
-  const served = (/"model"\s*:\s*"([^"]+)"/.exec(text) ?? [])[1] ?? null
-  if (served) return { status: res.status, served, error: null }
-  // 流里没读到 model：先看是否 data: 业务拒绝帧（非零 code 且无 choices）
+  // R12-T1/T2：**先判业务拒绝帧，再取 model**。旧版先正则取 model 就返回，
+  //   上游拒绝帧里回显的 model（风控/未登录/model_not_found）会被报成 ok:true 假 ✓，
+  //   与 JSON 分支「先归一业务码」的纪律自相矛盾。只评估完整 data: 行（半行解析失败即跳过）。
   for (const line of text.split("\n")) {
     const m = /^data:\s*(\{.*\})\s*$/.exec(line.trim())
     if (!m) continue
@@ -126,7 +124,12 @@ async function servedModel(fetchImpl, url, headers, slot, signal) {
     if (biz !== null && !Array.isArray(j?.choices)) {
       return { status: 200, served: null, error: sanitizeProbeError(m[1]), code: `http_200_biz_${biz}` }
     }
+    if (hasErrorEnvelope(j)) {
+      return { status: 200, served: null, error: sanitizeProbeError(m[1]), code: "http_200_error_envelope" }
+    }
   }
+  const served = (/"model"\s*:\s*"([^"]+)"/.exec(text) ?? [])[1] ?? null
+  if (served) return { status: res.status, served, error: null }
   return { status: res.status, served: null, error: "流结束但没有读到 model 字段", code: "no_model" }
 }
 

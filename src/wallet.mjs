@@ -19,6 +19,8 @@ import { marvisModule } from "./marvis-src.mjs"
 import { readMarvisAccounts, filterAccounts } from "./accounts.mjs"
 import { mergeSignal } from "./signal.mjs"
 import { errorCode, sanitizeProbeError } from "./errors.mjs"
+// R12-T4：200 + 业务错误码 / error 信封不得当成功钱包（与 probe 同一份判据）。
+import { bizCodeOf, hasErrorEnvelope } from "./envelope.mjs"
 
 // R7-T1（第七轮）：缺失 ≠ 0。R8-B1（第八轮）收紧：Number([])=0、Number([5])=5、
 //   Number("0x10")=16、Number("1e3")=1000 也会骗过 Number.isFinite —— 只认 number 类型
@@ -105,7 +107,20 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
         accounts.push({ displayName, error: `HTTP ${res.status}`, code: `http_${res.status}`, avail: null, total: null, frozen: null })
         continue
       }
-      const data = JSON.parse(text)?.data
+      // R12-T4：旧版只取 JSON.parse(text)?.data —— 上游 200 回
+      //   {code:4100404, msg:"未登录", data:{...}} 时被当成功钱包，agent 读到
+      //   一份「可用额度」而账号其实已失效/被风控。先归一业务码与 error 信封。
+      const parsed = JSON.parse(text)
+      const biz = bizCodeOf(parsed)
+      if (biz !== null) {
+        accounts.push({ displayName, error: sanitizeProbeError(text), code: `http_200_biz_${biz}`, avail: null, total: null, frozen: null })
+        continue
+      }
+      if (hasErrorEnvelope(parsed)) {
+        accounts.push({ displayName, error: sanitizeProbeError(text), code: "http_200_error_envelope", avail: null, total: null, frozen: null })
+        continue
+      }
+      const data = parsed?.data
       if (!data) {
         accounts.push({ displayName, error: "返回体没有 data", code: "no_data", avail: null, total: null, frozen: null })
         continue

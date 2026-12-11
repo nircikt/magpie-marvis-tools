@@ -23,6 +23,8 @@ import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { resolveMarvisRoot } from "./marvis-src.mjs"
+// R12-T5：严格有限数判据（与 wallet/probe 共用）——Number(null/true/[]/"  ") 会伪造 0。
+import { finiteNum } from "./envelope.mjs"
 
 const DEFAULT_COOLDOWN_MS = 1_800_000
 const MAX_COOLDOWN_MS = 8 * 60 * 60 * 1_000
@@ -48,8 +50,9 @@ function numEnv(name, fallback) {
   return Number.isFinite(raw) && raw >= 0 ? raw : fallback
 }
 function clampInt(v) {
-  const n = Number(v)
-  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0
+  // R12-T5：旧版 Number(v) 让 true→1、[]→0、"  "→0 冒充计数；只认有限 number/十进制串。
+  const n = finiteNum(v)
+  return n != null && n >= 0 ? Math.trunc(n) : 0
 }
 function riskScope() {
   return String(process.env.MARVIS_RISK_SCOPE ?? "").trim().toLowerCase() === "global" ? "global" : "account"
@@ -91,7 +94,7 @@ function readBreakerState(dir) {
       if (!v || typeof v !== "object") continue
       // 0.1.2：照抄 breaker.mjs 0.8.1 自愈——account 作用域下无 reason 的全局桶
       // 残留冷却只保留计数、丢弃 openedAt，否则诊断把已自愈的桶误报 open/anyOpen。
-      if (k === GLOBAL_BUCKET && !v.reason && riskScope() !== "global" && Number(v.openedAt) > 0) {
+      if (k === GLOBAL_BUCKET && !v.reason && riskScope() !== "global" && (finiteNum(v.openedAt) ?? 0) > 0) {
         out[k] = { ...v, openedAt: 0, stale: true }
       } else {
         out[k] = v
@@ -104,7 +107,7 @@ function readBreakerState(dir) {
       __meta: { lastUpdated },
       [GLOBAL_BUCKET]: {
         consecutiveOpens: clampInt(data.consecutiveOpens),
-        openedAt: Number.isFinite(Number(data.openedAt)) ? Number(data.openedAt) : 0,
+        openedAt: finiteNum(data.openedAt) ?? 0,
         failures: clampInt(data.failures),
         v1: true,
       },
@@ -122,8 +125,8 @@ function activeCooldownOf(s, base, consecutiveOpens) {
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const e = events[i]
     if (!e || !["open", "reopen", "cross-account"].includes(e.type)) continue
-    const ms = Number(e.cooldownMs)
-    if (Number.isFinite(ms) && ms >= 0) return { ms, source: "event" }
+    const ms = finiteNum(e.cooldownMs)
+    if (ms != null && ms >= 0) return { ms, source: "event" }
   }
   return { ms: Math.min(base * 2 ** consecutiveOpens, MAX_COOLDOWN_MS), source: "formula" }
 }
@@ -358,8 +361,15 @@ function timingStats(dir, limit) {
     }
     return null
   }
-  const totals = recs.map((r) => Number(r.total_ms)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b)
-  const ttfbs = recs.map((r) => Number(r.ttfb_ms)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b)
+  // R12-T5：旧版 Number(r.total_ms) 让 null→0、true→1、[]→0、"  "→0 全部过
+  //   Number.isFinite，伪造出 0 毫秒样本把 p50/p95 拉低（诊断谎报「上游很快」）。
+  //   只认有限 number 或纯十进制串，且耗时不可能为负。
+  const msSamples = (key) => recs
+    .map((r) => finiteNum(r?.[key]))
+    .filter((n) => n != null && n >= 0)
+    .sort((a, b) => a - b)
+  const totals = msSamples("total_ms")
+  const ttfbs = msSamples("ttfb_ms")
   // 0.1.4（第六轮 T6-3）：计数 map 必须无原型链——普通对象下 err_type="__proto__" 的
   //   赋值被 Object.prototype 的 setter 吞（计数丢失）、"constructor" 初值是 Object
   //   函数被字符串拼接（计数污染）。Object.create(null) 让任意 err_type 都是 own 数据键。
@@ -367,7 +377,7 @@ function timingStats(dir, limit) {
   const byStatus = Object.create(null)
   let errors = 0
   for (const r of recs) {
-    const status = Number(r.status) || 0
+    const status = finiteNum(r.status) ?? 0
     const errType = String(r.err_type ?? "")
     const isErr = status >= 400 || errType !== ""
     if (isErr) {
@@ -390,7 +400,15 @@ function timingStats(dir, limit) {
     byStatus,
     window: { first: recs[0]?.t ?? null, last: recs[n - 1]?.t ?? null },
     rawRiskCode: firstPresent("rawRiskCode", (v) => typeof v === "string" && Boolean(v)),
-    retryAfter: firstPresent("retryAfter", (v) => Number.isFinite(Number(v)) && Number(v) >= 0),
+    // R12-T5b：旧版 Number.isFinite(Number(v)) 让 true→1、[]→0、"  "→0 冒充秒数，
+    //   且 firstPresent 返回**原始值**（布尔/数组/空白直接漏进诊断）。改为归一后的有限数。
+    retryAfter: (() => {
+      for (let i = recs.length - 1; i >= 0; i -= 1) {
+        const n = finiteNum(recs[i]?.retryAfter)
+        if (n != null && n >= 0) return n
+      }
+      return null
+    })(),
   }
 }
 

@@ -47,6 +47,27 @@ export function maskId(raw) {
 }
 
 /**
+ * R12-T6：标识符/文本字段只认**字符串**（或有限数字，兼容上游把 loginType/guid 存成数字）。
+ * 旧版 String(v ?? "") 把 {} → "[object Object]"、true → "true"、[1,2] → "1,2" 全当真值：
+ * 坏 openid 会让坏槽通过「有 openid」门，坏 guid/loginType 会进签名与 TTL 判定。
+ * 与 provider refresh.mjs 第十轮 B-3（access_token 只认字符串）同一条纪律。
+ */
+function textOf(v) {
+  if (typeof v === "string") return v.trim()
+  if (typeof v === "number" && Number.isFinite(v)) return String(v)
+  return ""
+}
+
+/**
+ * R12-T6：令牌字段**只认非空字符串**——数字/对象/布尔/数组都不是合法令牌。
+ * 旧版 String(v.key || v.access || "") 会把 {} 变成 "[object Object]" 拿去签名，
+ * 表现为「钱包全部 401」而非「凭据形状坏、需重登」。
+ */
+function tokenOf(v) {
+  return typeof v === "string" ? v.trim() : ""
+}
+
+/**
  * 读出本机所有 marvis 账号（只读，不写回）。
  * @param {string} directory ctx.directory（会话工作目录；其下有 plugin-auth.json 时直接用，否则回退 magpieConfigDir()）
  * @returns {{file:string, list:Array<{key:string, displayName:string, label:string, credShape:string, hasRefresh:boolean, acct:{openid:string,accessToken:string,guid:string,loginType:string}}>}}
@@ -66,23 +87,24 @@ export function readMarvisAccounts(directory) {
     // R11-D11：裸 "marvis" 键也认（magpie 重写 auth 后可能落裸键；bench / probe-served-model 同款）
     if (!(key === "marvis" || key.startsWith("marvis#")) || !v || typeof v !== "object") continue
     const meta = v.metadata ?? {}
-    const openid = String(meta.openid ?? "")
+    const openid = textOf(meta.openid)
     // key 优先（0.1.1）：现行令牌在顶层 key；老账号只有 access 时兼容回退。
-    const accessToken = String(v.key || v.access || "")
+    // R12-T6：只认非空字符串令牌（对象/布尔/数组不得字符串化后拿去签名）。
+    const accessToken = tokenOf(v.key) || tokenOf(v.access)
     if (!accessToken || !openid) continue // 没有可用凭据的槽位跳过
-    const displayName = String(v.accountId || meta.nickname || "").trim() || maskId(openid)
+    const displayName = textOf(v.accountId) || textOf(meta.nickname) || maskId(openid)
     list.push({
       key,
       displayName,
       label: maskId(openid),
       // 形状诊断（不含令牌）：credShape 是记录的 type 字段，hasRefresh 标明能否续期
-      credShape: String(v.type ?? "unknown"),
-      hasRefresh: Boolean(String(v.refresh ?? "").trim()),
+      credShape: textOf(v.type) || "unknown",
+      hasRefresh: Boolean(tokenOf(v.refresh)),
       acct: {
         openid,
         accessToken,
-        guid: String(meta.guid ?? ""),
-        loginType: String(meta.loginType ?? "1"),
+        guid: textOf(meta.guid),
+        loginType: textOf(meta.loginType) || "1",
       },
     })
   }
@@ -121,10 +143,10 @@ export function readMarvisRecords(directory) {
     // R11-D11：裸 "marvis" 键也认（magpie 重写 auth 后可能落裸键；bench / probe-served-model 同款）
     if (!(key === "marvis" || key.startsWith("marvis#")) || !v || typeof v !== "object") continue
     const meta = v.metadata ?? {}
-    const openid = String(meta.openid ?? "")
+    const openid = textOf(meta.openid)
     // 第五轮 B9：openid 空时回退 key 区分坏槽；R9-B4：回退必须走 maskId(key 去前缀)，
     // 不落 openid 明文（key 形如 marvis#<openid>，直接回退 key 会暴露完整 openid）。
-    const displayName = String(v.accountId || meta.nickname || "").trim() || maskId(openid || key.replace(/^marvis#/, ""))
+    const displayName = textOf(v.accountId) || textOf(meta.nickname) || maskId(openid || key.replace(/^marvis#/, ""))
     // R9-B3：严格 finite（与 wallet/usage 同口径）——只认有限 number 或普通十进制串；
     //   数组/布尔/进制/指数/空白一律视为未知（null），不误报「已过期」。
     //   expires 是毫秒时间戳，合法大正整数原样保留；<1e11 当秒 epoch（老记录容错）。
@@ -141,15 +163,17 @@ export function readMarvisRecords(directory) {
       key,
       displayName,
       label: maskId(openid),
-      credShape: String(v.type ?? "unknown"),
-      hasKey: Boolean(String(v.key ?? "").trim()),
-      hasAccess: Boolean(String(v.access ?? "").trim()),
-      hasRefresh: Boolean(String(v.refresh ?? "").trim()),
+      credShape: textOf(v.type) || "unknown",
+      // R12-T6：hasKey/hasAccess/hasRefresh/usable 只认非空字符串令牌与非空字符串 openid，
+      //   旧版 String({}) ="[object Object]" 会把坏凭据标成可用。
+      hasKey: Boolean(tokenOf(v.key)),
+      hasAccess: Boolean(tokenOf(v.access)),
+      hasRefresh: Boolean(tokenOf(v.refresh)),
       expires: expiresMs,
       expiresInSec: expiresMs ? Math.round((expiresMs - Date.now()) / 1000) : null,
       lapsed: Boolean(v.lapsed),
       openidPresent: Boolean(openid),
-      usable: Boolean((String(v.key ?? "").trim() || String(v.access ?? "").trim()) && openid),
+      usable: Boolean((tokenOf(v.key) || tokenOf(v.access)) && openid),
     })
   }
   return { file, list }
