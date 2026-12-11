@@ -1,5 +1,20 @@
 # CHANGELOG — magpie-marvis-tools
 
+## 0.1.8 — 2026-12-11
+
+**第九轮全面自检：6 项确认修复 + sanitize 双副本同步（与 magpie-marvis 0.9.35 同轮）**
+
+基线 0.1.7（82 测试），本轮 +9 条第九轮回归，全量 **91 tests / 91 pass / 0 fail**，
+check **41/0**。实测兼容 magpie-marvis 0.9.33/0.9.34/0.9.35。
+
+- **R9-B1**：risk.mjs cooldownGuard 只认 global.state==="open" 且（有 reason 或 riskScope()==="global"），账号级冷却不再误触发全局守卫。
+- **R9-B3**：accounts.mjs expires 严格有限数校验（非法形状不伪造到期时间）。
+- **R9-B4**：accounts.mjs displayName 缺失时 maskId(key 去前缀) 兜底，不再裸显 key。
+- **R9-B5**：wallet.mjs 输出补 used 字段（看板/卡片口径对齐）。
+- **R9-B11**：check.mjs tokenRe 补 JWT（eyJ 头+长段）与 1_ refresh（60+）签名。
+- **R9-A3 镜像**：wallet.mjs finite 补 >=0（与 provider usage 同口径）+ 跨仓漂移守卫测试（provider 侧缺失即红）。
+- **R9-B7（双仓同步）**：errors.mjs sanitizeProbeError 通用 20+ 掩码豁免已知模型名前缀（deepseek-/hy3-/hy4-/marvis-/claude-/gpt-）与 ERR_ 码；与 provider scripts/probe-served-model.mjs 正本逐字同步，provider 侧新增跨仓一致性测试锁漂移。
+
 ## 0.1.7 — 2026-12-11
 
 **第八轮自检修复（离线复现红→绿，零真实上游请求）：**

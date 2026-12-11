@@ -7,7 +7,7 @@
 // 签名 / 直连 fetch / BASE 全部只读复用 magpie-marvis 的实现（见 marvis-src.mjs），
 // 保证与卡片额度同源同口径。
 //
-// ⚠ 令牌不进返回值、不进日志；对外只给 {displayName, avail, total, frozen}。
+// ⚠ 令牌不进返回值、不进日志；对外只给 {displayName, avail, total, frozen, used}（R9-B5 补 used）。
 // ⚠ ctx.abort（宿主 55s AbortSignal）必须透传：与每账号 15s 超时合并。
 // ⚠ 0.1.1：总预算 45s（< 宿主 55s）。N 账号串行 N×15s 可能超预算——超出即返回
 //   已采集部分 + {timedOut:true, pending:[...]}，不再让 agent 误读成「账号都坏了」。
@@ -25,10 +25,12 @@ import { errorCode, sanitizeProbeError } from "./errors.mjs"
 //   或普通十进制数字串（上游实测回 "10000000" 这类字符串）；数组/对象/布尔/进制/指数/
 //   纯空白一律 undefined，绝不伪造。与 provider usage.mjs 同口径（第八轮同步）。
 const finite = (v) => {
-  if (typeof v === "number") return Number.isFinite(v) ? v : undefined
+  // R9-A3（第九轮，镜像 provider usage.mjs）：token 计数不可能为负——负值是漂移形状
+  //   而非合法上报，拒成 undefined（缺失≠0，也不参与 avail 推算）。
+  if (typeof v === "number") return Number.isFinite(v) && v >= 0 ? v : undefined
   if (typeof v === "string" && /^[+-]?\d+(?:\.\d+)?$/.test(v.trim())) {
     const n = Number(v.trim())
-    return Number.isFinite(n) ? n : undefined
+    return Number.isFinite(n) && n >= 0 ? n : undefined
   }
   return undefined
 }
@@ -119,7 +121,9 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
         accounts.push({ displayName, error: "返回体没有可用钱包字段", code: "no_data", avail: null, total: null, frozen: null })
         continue
       }
-      accounts.push({ displayName, avail, total: total ?? null, frozen: frozen ?? null })
+      // R9-B5：成功行带 used（缺失显式 null）——used-only 回包 {used_tokens:"5"} 过
+      //   no_data 门后 avail/total/frozen 全 null，没有 used 字段时 agent 无法与失败区分。
+      accounts.push({ displayName, avail, total: total ?? null, frozen: frozen ?? null, used: used ?? null })
     } catch (err) {
       const code = errorCode(err)
       // 预算钳制导致的超时 / 宿主取消：账号没拿到公平探测窗口，进 pending。

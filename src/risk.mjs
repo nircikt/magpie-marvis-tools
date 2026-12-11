@@ -432,8 +432,14 @@ export function cooldownGuard(options = {}, openid = "") {
   const dir = stableDir(options)
   const buckets = breakerBuckets(readBreakerState(dir), Date.now())
   const global = buckets.find((b) => b.bucket === GLOBAL_BUCKET)
-  if (global && global.state === "open" && global.reason) {
-    return { tripped: true, retryAfterMs: global.retryAfterMs, reason: `全局共因闸（${global.reason}）` }
+  // R9-B1：scope=global 时 openBreaker 把失败开闸写进 "*" 桶且不写 tripReason——
+  //   全局桶 open 即冷却（与 breaker.mjs 语义对齐），不能因缺 reason 放行真实探针；
+  //   account 作用域保持原语义（无 reason 残留已被 readBreakerState 自愈成 closed）。
+  if (global && global.state === "open" && (global.reason || riskScope() === "global")) {
+    const reason = global.reason
+      ? `全局共因闸（${global.reason}）`
+      : "全局熔断冷却（MARVIS_RISK_SCOPE=global）"
+    return { tripped: true, retryAfterMs: global.retryAfterMs, reason }
   }
   // 与 breaker.mjs accountKeyOf 同算法：sha256(openid).slice(0,12)
   const key = String(openid ?? "").trim()

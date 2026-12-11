@@ -90,7 +90,9 @@ function walk(dir) {
 const files = walk(ROOT).filter((p) => !p.includes(`${join(ROOT, "scripts")}`))
 // 0.1.2：同时抓单反斜杠（C:\Users / D:\DSH）、JSON 转义双反斜杠（C:\\Users）与正斜杠（C:/Users）
 const localPathRe = /[A-Za-z]:[\\/]{1,2}(?:Users|DSH)|\/Users\/[a-z]/i
-const tokenRe = /\b(?:sk-[A-Za-z0-9]{20,}|mv_[A-Za-z0-9._-]{20,}|Bearer\s+[A-Za-z0-9._\-]{30,})/
+// R9-B11：与 provider SUSPECT 对齐——补 typ 首 JWT（任意 eyJ 头 + 长 payload 段）与
+//   1_ 长 refresh；旧版只有 sk-/mv_/Bearer，src 植入真形状 JWT/refresh 会被放行。
+const tokenRe = /\b(?:sk-[A-Za-z0-9]{20,}|mv_[A-Za-z0-9._-]{20,}|Bearer\s+[A-Za-z0-9._\-]{30,})|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{20,}|\b1_[A-Za-z0-9._-]{60,}/
 let dirty = []
 for (const f of files) {
   const text = readFileSync(f, "utf8")

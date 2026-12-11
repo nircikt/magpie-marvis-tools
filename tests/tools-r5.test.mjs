@@ -346,7 +346,7 @@ test("B3：归一返回字符串也拦原型键（Object.hasOwn 守卫）；正�
 
 // ───────────────────────── B9 坏槽显示名 ─────────────────────────
 
-test("B9：readMarvisRecords 无 openid 坏槽 displayName 回退 key（可区分，不再全是「未指定账号」）", () => {
+test("B9/R9-B4：readMarvisRecords 无 openid 坏槽 displayName 回退 maskId(key 去前缀)（可区分且不落 openid 明文）", () => {
   const dir = tmpDir("b9-records")
   writeAuth(dir, {
     "marvis#bad1": { type: "oauth", metadata: {} },
@@ -357,8 +357,10 @@ test("B9：readMarvisRecords 无 openid 坏槽 displayName 回退 key（可区�
   const { list } = accountsNS.readMarvisRecords(dir)
   const bad1 = list.find((a) => a.key === "marvis#bad1")
   const bad2 = list.find((a) => a.key === "marvis#bad2")
-  assert.equal(bad1.displayName, "marvis#bad1")
-  assert.equal(bad2.displayName, "marvis#bad2")
+  // R9-B4：旧断言锁的是回退完整 key（marvis#bad1）——key 形如 marvis#<openid>，
+  // 会暴露 openid 明文；现回退 maskId(key 去前缀)，短后缀原样、长 openid 首4尾4。
+  assert.equal(bad1.displayName, "bad1")
+  assert.equal(bad2.displayName, "bad2")
   assert.notEqual(bad1.displayName, bad2.displayName, "坏槽必须可区分")
   assert.equal(list.find((a) => a.key === "marvis#named").displayName, "Named", "accountId 优先不变")
   assert.equal(list.find((a) => a.key === "marvis#masked").displayName, "open…3456", "有 openid 仍走脱敏标签")

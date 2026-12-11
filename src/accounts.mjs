@@ -120,16 +120,21 @@ export function readMarvisRecords(directory) {
     if (!key.startsWith("marvis#") || !v || typeof v !== "object") continue
     const meta = v.metadata ?? {}
     const openid = String(meta.openid ?? "")
-    // 第五轮 B9：openid 空时回退 key——maskId("") 返回 truthy「未指定账号」，
-    // 旧 `|| key` 是死代码，多个坏槽显示名全相同无法区分。
-    const displayName = String(v.accountId || meta.nickname || "").trim() || (openid ? maskId(openid) : key)
-    const expires = Number(v.expires)
-    const expiresMs =
-      Number.isFinite(expires) && expires > 0
-        ? expires < 1e11
-          ? expires * 1000
-          : expires
-        : null
+    // 第五轮 B9：openid 空时回退 key 区分坏槽；R9-B4：回退必须走 maskId(key 去前缀)，
+    // 不落 openid 明文（key 形如 marvis#<openid>，直接回退 key 会暴露完整 openid）。
+    const displayName = String(v.accountId || meta.nickname || "").trim() || maskId(openid || key.replace(/^marvis#/, ""))
+    // R9-B3：严格 finite（与 wallet/usage 同口径）——只认有限 number 或普通十进制串；
+    //   数组/布尔/进制/指数/空白一律视为未知（null），不误报「已过期」。
+    //   expires 是毫秒时间戳，合法大正整数原样保留；<1e11 当秒 epoch（老记录容错）。
+    const rawExpires = v.expires
+    let expires = null
+    if (typeof rawExpires === "number") {
+      expires = Number.isFinite(rawExpires) ? rawExpires : null
+    } else if (typeof rawExpires === "string" && /^[+-]?\d+(?:\.\d+)?$/.test(rawExpires.trim())) {
+      const n = Number(rawExpires.trim())
+      expires = Number.isFinite(n) ? n : null
+    }
+    const expiresMs = expires != null && expires > 0 ? (expires < 1e11 ? expires * 1000 : expires) : null
     list.push({
       key,
       displayName,
