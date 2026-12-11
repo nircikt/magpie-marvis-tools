@@ -46,9 +46,12 @@ export function sanitizeProbeError(raw) {
     .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [已脱敏]")
     .replace(/\beyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,}){1,2}/g, "[已脱敏]")
     .replace(/\b(?:mv_|1_)[A-Za-z0-9._-]{4,}/g, "[已脱敏]")
-    // R9-B7 (round 9): exempt known model-name prefixes + ERR_ codes from the generic
-    //   long-run mask so diagnostics keep readable model ids (deepseek-v4-1-flash-261017,
-    //   hy3-preview-agent-real) and error codes instead of over-masking them.
-    .replace(/[A-Za-z0-9_\-]{20,}/g, (m) => (/^(?:deepseek-|hy3-|hy4-|marvis-|claude-|gpt-|ERR_)/i.test(m) ? m : "[已脱敏]"))
+    // R10-S1: keep only the exact, already-verified model-id shapes and ERR_
+    //   error codes readable. A generic `gpt-` prefix would also exempt garbage
+    //   like `gpt-AAAAAAAA...`, so it is deliberately NOT in the whitelist.
+    .replace(/[A-Za-z0-9_\-]{20,}/g, (m) =>
+      (/^ERR_[A-Z0-9_]+$/i.test(m) ||
+       /^(?:deepseek-v4-[a-z0-9]+(?:-[a-z0-9]+)*|hy3-[a-z0-9]+(?:-[a-z0-9]+)*|hy4-[a-z0-9]+(?:-[a-z0-9]+)*|marvis-[a-z0-9]+(?:-[a-z0-9]+)*|claude-[a-z0-9]+(?:-[a-z0-9]+)*|gpt-[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)*)$/i.test(m)
+        ? m : "[已脱敏]"))
     .slice(0, 160)
 }

@@ -135,19 +135,19 @@ test("T6-8b：marvis_quota description 是配置目录口径，不再误导「�
 
 // ───────────────────────── D1-D3 README 文案 ─────────────────────────
 
-test("D1：README 当前版本行与 package.json 一致，轮次是第九轮（不得写第七轮）", () => {
+test("D1：README 当前版本行与 package.json 一致，轮次是第十轮（不得写第七轮）", () => {
   const readme = readFileSync(join(ROOT, "README.md"), "utf8")
   const line = readme.split("\n").find((l) => l.includes("当前版本"))
   assert.ok(line, "README 要有「当前版本」行")
   assert.ok(line.includes(PKG_VER), `当前版本行须含 package.json 版本 ${PKG_VER}`)
-  assert.ok(line.includes("第九轮自检修复"), `当前版本对应第九轮：${line}`)
+  assert.ok(line.includes("第十轮自检修复"), `当前版本对应第十轮：${line}`)
   assert.ok(!line.includes("第七轮自检修复"), "不得写成第七轮（那是 0.1.6）")
 })
 
-test("D2：README 测试数归属正确——91/41 是当前版本第九轮，0.1.3 第四轮是 47/37", () => {
+test("D2：README 测试数归属正确——97/41 是当前版本第十轮，0.1.3 第四轮是 47/37", () => {
   const readme = readFileSync(join(ROOT, "README.md"), "utf8")
   assert.ok(!readme.includes("0.1.3 第五轮修复后实测"), "测试数不得归到 0.1.3 名下")
-  assert.ok(readme.includes(`${PKG_VER} 第九轮修复后实测：91`), `91 测试归属当前版本 ${PKG_VER} 第九轮`)
+  assert.ok(readme.includes(`${PKG_VER} 第十轮修复后实测：97`), `97 测试归属当前版本 ${PKG_VER} 第十轮`)
   assert.ok(/0\.1\.3 第四轮 47/.test(readme), "0.1.3 第四轮 47/37 作历史对照")
 })
 
@@ -160,7 +160,7 @@ test("D3：README 测试命令覆盖全部 tests/*.test.mjs（照抄能跑出全
 
 // ───────────────────────── D4 marvisModule 兼容版本文案 ─────────────────────────
 
-test("D4：marvisModule 501 文案同步当前版本「实测兼容 0.9.33/0.9.34/0.9.35」（不再写 0.1.3/0.9.29）", async () => {
+test("D4：marvisModule 501 文案同步当前版本「实测兼容 0.9.34/0.9.35/0.9.36」（不再写 0.1.3/0.9.29）", async () => {
   const stub = tmpDir("d4-stub")
   mkdirSync(join(stub, "src"), { recursive: true })
   writeFileSync(join(stub, "src", "context.mjs"), `export const BASE="https://stub.example";`, "utf8")
@@ -168,7 +168,7 @@ test("D4：marvisModule 501 文案同步当前版本「实测兼容 0.9.33/0.9.3
     () => marvisModule("src/context.mjs", { marvisDir: stub }, ["__definitely_missing__"]),
     (err) => {
       assert.equal(err.status, 501)
-      assert.ok(err.message.includes(`${PKG_VER} 实测兼容 0.9.33/0.9.34/0.9.35`), `compat text must match current version: ${err.message}`)
+      assert.ok(err.message.includes(`${PKG_VER} 实测兼容 0.9.34/0.9.35/0.9.36`), `compat text must match current version: ${err.message}`)
       assert.ok(!err.message.includes("0.1.3 实测兼容"), "不得再写 0.1.3 实测兼容 0.9.29/0.9.30")
       return true
     },

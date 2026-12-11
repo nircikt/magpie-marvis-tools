@@ -116,14 +116,39 @@ export async function executeQuota(args = {}, ctx = {}, options = {}) {
       const total = finite(data.total_tokens)
       const used = finite(data.used_tokens)
       const frozen = finite(data.frozen_tokens)
-      const avail = finite(data.avail_tokens) ?? (total != null && used != null ? Math.max(0, total - used) : null)
+      const reportedAvail = finite(data.avail_tokens)
+      let avail = reportedAvail ?? (total != null && used != null ? Math.max(0, total - used) : null)
+      let availSource = reportedAvail != null ? "reported" : avail != null ? "derived" : null
+      let assumption = null
+      // 上游同时报 avail/total/used/frozen，且 avail==total-used 时，说明 avail
+      // 明显未扣 frozen（provider usage.mjs 把 frozen 当独立诊断项，不再扣）。
+      // 为免谎报可用额度，保守扣掉 frozen，并把假设写进诊断字段。
+      if (
+        frozen != null && frozen > 0 && reportedAvail != null &&
+        total != null && used != null && reportedAvail === Math.max(0, total - used)
+      ) {
+        avail = Math.max(0, reportedAvail - frozen)
+        availSource = "derived_minus_frozen"
+        assumption =
+          `upstream avail_tokens=${reportedAvail} equals total-used and frozen_tokens=${frozen}; ` +
+          "reported avail appears to exclude frozen, so it was deducted conservatively."
+      }
       if (total == null && used == null && avail == null && frozen == null) {
         accounts.push({ displayName, error: "返回体没有可用钱包字段", code: "no_data", avail: null, total: null, frozen: null })
         continue
       }
       // R9-B5：成功行带 used（缺失显式 null）——used-only 回包 {used_tokens:"5"} 过
       //   no_data 门后 avail/total/frozen 全 null，没有 used 字段时 agent 无法与失败区分。
-      accounts.push({ displayName, avail, total: total ?? null, frozen: frozen ?? null, used: used ?? null })
+      const row = {
+        displayName,
+        avail,
+        total: total ?? null,
+        frozen: frozen ?? null,
+        used: used ?? null,
+        ...(availSource ? { availSource } : {}),
+        ...(assumption ? { assumption } : {}),
+      }
+      accounts.push(row)
     } catch (err) {
       const code = errorCode(err)
       // 预算钳制导致的超时 / 宿主取消：账号没拿到公平探测窗口，进 pending。

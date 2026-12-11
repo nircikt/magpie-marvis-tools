@@ -23,6 +23,29 @@ import { cooldownGuard } from "./risk.mjs"
 
 const PROBE_TIMEOUT_MS = 45_000
 
+/**
+ * R10-S4：gateway / legacy-only 槽位声明。provider src/context.mjs 的 TABLE 没列
+ * flash-external / hy3 / venus-vision-llm 等网关槽，这些槽位不能当 unknown 蒙混。
+ * 键是 provider canonicalModelId 之后的槽名；值来源：flash-external / hy3 取
+ * gateway/models.json aliases 的 name（上游响应体应回的 model），venus-vision-llm
+ * 取 provider context.mjs 注释记载的实测回显（→ default）。
+ */
+const GATEWAY_LEGACY_DECLARED = Object.freeze({
+  "deepseek-v4-flash-external": "deepseek-v4-flash-202605",
+  hy3: "hy3",
+  "venus-vision-llm": "default",
+})
+
+function declaredSlot(slot, displayBySlot, expectedServedModel) {
+  if (Object.hasOwn(displayBySlot, slot)) {
+    return { declared: expectedServedModel(slot), declaredReason: null }
+  }
+  if (Object.hasOwn(GATEWAY_LEGACY_DECLARED, slot)) {
+    return { declared: GATEWAY_LEGACY_DECLARED[slot], declaredReason: "gateway_or_legacy_slot_mapping" }
+  }
+  return { declared: null, declaredReason: "unknown_slot_not_in_provider_TABLE_or_gateway_mapping" }
+}
+
 /** 上游业务码成功集合（信封 code 的 0/"0"/200/"200"；其余非零 = 业务失败） */
 const SUCCESS_CODES = new Set(["0", "200"])
 /** 非 200 一律业务失败；200 信封按此判 */
@@ -161,7 +184,8 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
       slot,
       wsOnly: true,
       served: null,
-      declared: Object.hasOwn(DISPLAY_BY_SLOT, slot) ? expectedServedModel(slot) : null,
+      declared: declaredSlot(slot, DISPLAY_BY_SLOT, expectedServedModel).declared,
+      declaredReason: declaredSlot(slot, DISPLAY_BY_SLOT, expectedServedModel).declaredReason,
       ok: null,
       note:
         `「${slot}」是 WS-only 槽位，只在 Marvis PC 客户端的 WS relay 通道（ws://127.0.0.1:10123/）存在，` +
@@ -186,8 +210,7 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
   // 不在 DISPLAY_BY_SLOT）declared=null，此时 ok 必须是 null（无从判定），
   // 绝不能退化成「有 served 就算 ok=true」——那会把上游任意快照静默判成 ✓。
   // 第五轮 B3：Object.hasOwn 查表，`in` 会命中原型链（"toString" in obj 恒 true）。
-  const known = Object.hasOwn(DISPLAY_BY_SLOT, slot)
-  const declared = known ? expectedServedModel(slot) : null
+  const { declared, declaredReason } = declaredSlot(slot, DISPLAY_BY_SLOT, expectedServedModel)
 
   // 0.1.3（B1）：熔断冷却中默认拒发真实请求（force:true 才放行）
   if (args.force !== true) {
@@ -199,6 +222,7 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
         account: chosen.displayName,
         wsOnly: false,
         declared,
+        declaredReason,
         served: null,
         status: 0,
         ok: null,
@@ -227,7 +251,7 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
   const remaining = PROBE_TIMEOUT_MS - (Date.now() - startedAt)
   if (remaining <= 500) {
     return {
-      model, slot, account: chosen.displayName, wsOnly: false, declared,
+      model, slot, account: chosen.displayName, wsOnly: false, declared, declaredReason,
       served: null, status: 0, ok: null, code: "budget_exhausted",
       error: null,
       note: `本地预算已耗尽（imports/签名耗时 ${Date.now() - startedAt}ms ≥ 44.5s，剩余 ≤ 500ms 安全余量），未发真实请求。`,
@@ -257,13 +281,14 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
     account: chosen.displayName,
     wsOnly: false,
     declared,
+    declaredReason,
     served: r.served,
     status: r.status,
     ok,
     error: r.error,
     ...(r.code ? { code: r.code } : {}),
     ...(declared === null && r.served
-      ? { note: `「${slot}」不在已知槽位表里，没有声明值可比对（ok=null）。served=${r.served} 仅供参考；要探已知槽请用 main-auto / deepseek-v4-pro-external 等注册表槽位名。` }
+      ? { note: `「${slot}」没有声明值可比对（${declaredReason}），ok=null。served=${r.served} 仅供参考；要探已知槽请用 main-auto / deepseek-v4-pro-external 等注册表槽位名。` }
       : {}),
     ...(declared !== null && !ok && r.served
       ? { note: `这个号被路由到了别的快照：${r.served}（不是声明里的 ${declared}）。要拿回声明模型，改用防降级槽位 deepseek-v4-pro-external。` }

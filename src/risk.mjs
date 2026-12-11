@@ -71,9 +71,9 @@ function readJson(file) {
 /** 读熔断状态（v2 多桶 / v1 扁平），归一成桶 map */
 function readBreakerState(dir) {
   const data = readJson(join(dir, "breaker-state.json"))
-  if (!data || typeof data !== "object") return {}
+  if (!data || typeof data !== "object") return { __meta: { lastUpdated: null } }
   if (data.version === 2 && data.accounts && typeof data.accounts === "object") {
-    const out = {}
+    const out = { __meta: { lastUpdated: Number.isFinite(Number(data.lastUpdated)) ? Number(data.lastUpdated) : null } }
     for (const [k, v] of Object.entries(data.accounts)) {
       if (!v || typeof v !== "object") continue
       // 0.1.2：照抄 breaker.mjs 0.8.1 自愈——account 作用域下无 reason 的全局桶
@@ -88,6 +88,7 @@ function readBreakerState(dir) {
   }
   if ("consecutiveOpens" in data || "openedAt" in data || "failures" in data) {
     return {
+      __meta: { lastUpdated: Number.isFinite(Number(data.lastUpdated)) ? Number(data.lastUpdated) : null },
       [GLOBAL_BUCKET]: {
         consecutiveOpens: clampInt(data.consecutiveOpens),
         openedAt: Number.isFinite(Number(data.openedAt)) ? Number(data.openedAt) : 0,
@@ -96,7 +97,7 @@ function readBreakerState(dir) {
       },
     }
   }
-  return {}
+  return { __meta: { lastUpdated: null } }
 }
 
 /** 本次冷却的实际时长：优先用落盘事件里的 cooldownMs（breaker.mjs 开闸时已含 ±10% jitter），
@@ -117,7 +118,9 @@ function activeCooldownOf(s, base, consecutiveOpens) {
 /** 按 breaker.mjs 的退避公式判定每个桶的状态 */
 function breakerBuckets(state, nowMs) {
   const base = intEnv("MARVIS_RISK_COOLDOWN_MS", DEFAULT_COOLDOWN_MS, { allowZero: true })
-  return Object.entries(state).map(([bucket, s]) => {
+  return Object.entries(state)
+    .filter(([bucket]) => bucket !== "__meta")
+    .map(([bucket, s]) => {
     const consecutiveOpens = clampInt(s.consecutiveOpens)
     const failures = clampInt(s.failures)
     let openedAt = clampInt(s.openedAt)
@@ -330,6 +333,16 @@ function timingStats(dir, limit) {
     if (older.length) recs = older.concat(recs)
   }
   if (recs.length === 0) return empty
+  // R10-S2: only expose risk fields actually present in the timing records.
+  // The current provider requestlog.mjs does NOT write them, so the default is
+  // null (unknown), never a guessed code or retry value.
+  const firstPresent = (key, check) => {
+    for (let i = recs.length - 1; i >= 0; i -= 1) {
+      const v = recs[i]?.[key]
+      if (check(v)) return v
+    }
+    return null
+  }
   const totals = recs.map((r) => Number(r.total_ms)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b)
   const ttfbs = recs.map((r) => Number(r.ttfb_ms)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b)
   // 0.1.4（第六轮 T6-3）：计数 map 必须无原型链——普通对象下 err_type="__proto__" 的
@@ -361,6 +374,8 @@ function timingStats(dir, limit) {
     byType,
     byStatus,
     window: { first: recs[0]?.t ?? null, last: recs[n - 1]?.t ?? null },
+    rawRiskCode: firstPresent("rawRiskCode", (v) => typeof v === "string" && Boolean(v)),
+    retryAfter: firstPresent("retryAfter", (v) => Number.isFinite(Number(v)) && Number(v) >= 0),
   }
 }
 
@@ -379,7 +394,8 @@ export async function executeRisk(args = {}, ctx = {}, options = {}) {
   const limit = Number.isFinite(n) && n > 0 ? Math.max(1, Math.min(200, Math.trunc(n))) : 50
   const dir = stableDir(options)
   const nowMs = Date.now()
-  const buckets = breakerBuckets(readBreakerState(dir), nowMs)
+  const rawBreakerState = readBreakerState(dir)
+  const buckets = breakerBuckets(rawBreakerState, nowMs)
   const open = buckets.filter((b) => b.state === "open")
   // 0.1.1：共因闸（0.9.26 最关键的语义）——配置 + 全局桶是否已被 trip。
   //   breaker.mjs 里只有 trip()（跨账号共因）产生的全局冷却带 reason；
@@ -403,6 +419,11 @@ export async function executeRisk(args = {}, ctx = {}, options = {}) {
     network: false,
     dir,
     breaker: {
+      // R10-S2: explicit snapshot semantics. This tool reads a local file once;
+      // it is NOT the live breaker singleton, so the status is intentionally stale.
+      source: "breaker_snapshot",
+      stale: true,
+      lastUpdated: rawBreakerState.__meta?.lastUpdated ?? null,
       cooldownBaseMs: intEnv("MARVIS_RISK_COOLDOWN_MS", DEFAULT_COOLDOWN_MS, { allowZero: true }),
       threshold: intEnv("MARVIS_RISK_THRESHOLD", 5),
       scope: String(process.env.MARVIS_RISK_SCOPE ?? "").trim().toLowerCase() === "global" ? "global" : "account",

@@ -1,5 +1,30 @@
 # CHANGELOG — magpie-marvis-tools
 
+## 0.1.9 — 2026-12-11
+
+**第十轮自检修复：脱敏豁免收紧（双仓同步）+ risk 快照诚实标注 + wallet frozen 语义 + probe 声明映射（与 magpie-marvis 0.9.36 同轮）**
+
+基线 0.1.8（91 测试），本轮 +6 条第十轮回归，全量 **97 tests / 97 pass / 0 fail**，
+check **41/0**。实测兼容 magpie-marvis 0.9.34/0.9.35/0.9.36。
+
+- **R10-S1（双仓同步）**：errors.mjs sanitizeProbeError 的 20+ 长串豁免只看前缀
+  （deepseek-/hy3-/hy4-/marvis-/claude-/gpt-）—— `gpt-`+40×A 这类真实令牌撞上前缀
+  整段漏出。改「已知模型结构 + ERR_ 短码」严格白名单，与 provider
+  scripts/probe-served-model.mjs 正本同步（provider 侧 isKnownModelId 结构校验更严，
+  跨仓一致性测试锁「共享规则行为一致」）。
+- **R10-S2**：risk.mjs 把本地 breaker-state.json 快照当实时信号输出。顶层补
+  `source:"breaker_snapshot"`、`stale:true`、`lastUpdated`（读自落盘 lastUpdated，
+  无则 null）；timing 摘要的 rawRiskCode/retryAfter 只在日志记录真实存在时透传，
+  否则 null（不猜值）。__meta 不进桶列表。
+- **R10-S3**：wallet.mjs avail 忽略 frozen —— total/used/frozen/avail 均合法且
+  avail===total-used 且 frozen>0 时，保守扣 frozen，标
+  `availSource:"derived_minus_frozen"` + 中英文诊断假设（reportedAvail 保留原值）；
+  数据一致时保持原值不加字段（R9 精确断言保留）。
+- **R10-S4**：probe.mjs 网关 legacy 槽位映射缺口 —— 新增 GATEWAY_LEGACY_DECLARED
+  与 declaredSlot()：deepseek-v4-flash-external→deepseek-v4-flash-202605、hy3→hy3、
+  venus-vision-llm→default；WS-only 与 unknown 结果均带 declared/declaredReason，
+  不再裸 null。
+
 ## 0.1.8 — 2026-12-11
 
 **第九轮全面自检：6 项确认修复 + sanitize 双副本同步（与 magpie-marvis 0.9.35 同轮）**
