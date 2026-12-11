@@ -111,6 +111,16 @@ function sanitizeProbeError(raw) {
     .replace(/[A-Za-z0-9_\-]{20,}/g, "[已脱敏]")
 }
 
+/** 第五轮 B2c：probe 失败分类——合并信号的 reason 记录第一触发源：
+ *  deadline（AbortSignal.timeout）到期 reason.name==="TimeoutError" → timeout
+ *  （与 quota 原生 fetch TimeoutError 同口径）；宿主取消 → aborted；其余走共享 errorCode。 */
+function probeFailureCode(err, signal, hostAbort) {
+  const reasonName = String(signal?.reason?.name ?? err?.reason?.name ?? "")
+  if (err?.name === "TimeoutError" || reasonName === "TimeoutError") return "timeout"
+  if (hostAbort?.aborted) return "aborted"
+  return errorCode(err)
+}
+
 /**
  * @param {{model:string, account?:string, acknowledge:boolean}} args
  * @param {{abort?:AbortSignal, directory?:string}} ctx
@@ -136,7 +146,18 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
 
   const { BASE_V1, DISPLAY_BY_SLOT, expectedServedModel, canonicalModelId, isWsOnlySlot } =
     await marvisModule("src/context.mjs", options, ["BASE_V1", "DISPLAY_BY_SLOT", "expectedServedModel", "canonicalModelId", "isWsOnlySlot"])
-  const slot = canonicalModelId(model)
+  const slot0 = canonicalModelId(model)
+  // 0.1.3（第五轮 B3）：原型链守卫——canonicalModelId("toString"/"constructor") 经
+  //   MODEL_ALIASES[id] 命中 Object.prototype 返回函数/对象；JSON.stringify({model:fn})
+  //   会丢 model 键，把缺 model 的真实请求发上游。非字符串归一结果或原型键 → 400，
+  //   绝不发请求（根因在 provider context.mjs 另修，这里是 probe 侧自保）。
+  if (typeof slot0 !== "string" || !slot0.trim() || Object.hasOwn(Object.prototype, slot0)) {
+    throw Object.assign(
+      new Error(`非法模型名「${model}」：归一结果不是字符串或命中原型链键，已拒绝（不发上游请求）。`),
+      { status: 400 },
+    )
+  }
+  const slot = slot0
 
   // WS-only 槽：直连必败，不发请求，返回 relay 探针说明
   if (isWsOnlySlot(slot)) {
@@ -145,7 +166,7 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
       slot,
       wsOnly: true,
       served: null,
-      declared: slot in DISPLAY_BY_SLOT ? expectedServedModel(slot) : null,
+      declared: Object.hasOwn(DISPLAY_BY_SLOT, slot) ? expectedServedModel(slot) : null,
       ok: null,
       note:
         `「${slot}」是 WS-only 槽位，只在 Marvis PC 客户端的 WS relay 通道（ws://127.0.0.1:10123/）存在，` +
@@ -169,7 +190,8 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
   // 0.1.1：只有 TABLE 里的已知槽才有声明值可比。未知槽（canonicalModelId 原样返回、
   // 不在 DISPLAY_BY_SLOT）declared=null，此时 ok 必须是 null（无从判定），
   // 绝不能退化成「有 served 就算 ok=true」——那会把上游任意快照静默判成 ✓。
-  const known = slot in DISPLAY_BY_SLOT
+  // 第五轮 B3：Object.hasOwn 查表，`in` 会命中原型链（"toString" in obj 恒 true）。
+  const known = Object.hasOwn(DISPLAY_BY_SLOT, slot)
   const declared = known ? expectedServedModel(slot) : null
 
   // 0.1.3（B1）：熔断冷却中默认拒发真实请求（force:true 才放行）
@@ -213,20 +235,23 @@ export async function executeProbe(args = {}, ctx = {}, options = {}) {
       model, slot, account: chosen.displayName, wsOnly: false, declared,
       served: null, status: 0, ok: null, code: "budget_exhausted",
       error: null,
-      note: `本地预算已耗尽（imports/签名耗时 ${Date.now() - startedAt}ms ≥ 45s），未发真实请求。`,
+      note: `本地预算已耗尽（imports/签名耗时 ${Date.now() - startedAt}ms ≥ 44.5s，剩余 ≤ 500ms 安全余量），未发真实请求。`,
     }
   }
 
+  const signal = mergeSignal(ctx.abort, remaining)
   let r
   try {
-    r = await servedModel(fetchImpl, `${BASE_V1}/chat/completions`, headers, slot, mergeSignal(ctx.abort, remaining))
+    r = await servedModel(fetchImpl, `${BASE_V1}/chat/completions`, headers, slot, signal)
   } catch (err) {
     // 0.1.3（B3）：错误分类码与 quota 同口径（http_*/timeout/aborted/net_*/error）
+    // 第五轮 B2c：directPost onAbort 恒造 name:AbortError 无视 signal.reason——
+    //   本地预算到期（reason=TimeoutError）归 timeout，不再误读成用户取消。
     r = {
       status: 0,
       served: null,
       error: String(err?.message ?? err).slice(0, 200),
-      code: ctx.abort?.aborted ? "aborted" : errorCode(err),
+      code: probeFailureCode(err, signal, ctx.abort),
     }
   }
   const ok = declared === null ? null : Boolean(r.served) && r.served === declared

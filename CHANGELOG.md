@@ -1,5 +1,36 @@
 # CHANGELOG — magpie-marvis-tools
 
+## 0.1.4 — 2026-12-11
+
+**第五轮审计修复（2026-12-11，逐项离线复现确认）：**
+- **B1（P1 核心）**：`ctx.directory` 是宿主会话工作目录而非 magpie 配置目录（二进制实证
+  runTool `ctx.directory=process.cwd()`），旧版直接当配置目录读 → 生产 quota/probe 恒 400
+  「没找到账号」、login_status count=0。`accounts.mjs` 新增 `magpieConfigDir()`
+  （MAGPIE_CONFIG > XDG_CONFIG_HOME/magpie > ~/.config/magpie，与 provider probe 脚本同口径）；
+  directory 下有 plugin-auth.json 才直接用（测试注入/显式覆盖），否则回退配置目录；
+  `readMarvisAccounts`/`readMarvisRecords` 同用此解析，`file` 字段反映真实解析路径。
+- **B2**：errorCode 三盲区——①读 `err.cause.code`/`err.cause.message`/`err.code`
+  （原生 fetch 网络错是 TypeError("fetch failed")，errno 在 cause；Bun 直接挂 err.code），
+  fetch failed 不再误归 `error`；②中文看门狗文案「TTFB 超时/connect 超时/空闲超时/流式空闲
+  超时」归 `timeout`；③读 `err.reason`，probe 侧按合并 signal 的 reason（TimeoutError=预算
+  到期）区分 `timeout` 与用户取消 `aborted`——directPost onAbort 恒造 AbortError 无视
+  signal.reason 导致的口径分裂已修，与 quota（原生 fetch TimeoutError→timeout）同口径。
+- **B3**：probe 原型链守卫——`canonicalModelId("toString"/"constructor")` 经
+  `MODEL_ALIASES[id]` 命中 Object.prototype 返回函数，`JSON.stringify({model:fn})` 丢 model
+  键、把缺 model 的真实请求发上游；现在非字符串归一结果/原型键直接 400 零请求，
+  `DISPLAY_BY_SLOT` 查表改 `Object.hasOwn`（根因在 provider context.mjs 另修）。
+- **B9**：`readMarvisRecords` 坏槽 displayName 回退 key——`maskId("")` 返回 truthy
+  「未指定账号」，旧 `|| key` 是死代码，多个坏槽显示名全相同无法区分。
+- **W1**：`mergeSignal` 无 AbortSignal.any 兜底路径 settle 时摘两路监听（修监听泄漏），
+  `ctl.abort(src.reason)` 保留触发源 reason（TimeoutError/用户取消原因）。
+- **W6**：check.mjs 钉 README「当前版本」/CHANGELOG 顶版本与 package.json 同步
+  （provider check ⑧b 同款守卫）；新增同名测试。
+- 轻微：probe `budget_exhausted` note 阈值改准确（≥44.5s、剩余 ≤500ms，不是「≥45s」）；
+  login_status 可续期提示兼容老 oauth+access 形状（按 hasKey 动态给 key/access）。
+- 明确不做（待复现，不强改）：W2 relayProbe DNS（默认 127.0.0.1 无 DNS，800ms 有界）、
+  W3 probe SSE 信封（未见 Marvis 这样下发）、W5 quota directFetch（与 usage 卡片同源设计如此）。
+- 测试 47 → 66 条（新增 `tests/tools-r5.test.mjs` 19 条第五轮回归）；check 37 → 39 项。
+
 ## 0.1.3 — 2026-12-11
 
 **第四轮全面自检修复（3 路只读审计 + 逐项离线复现）**

@@ -1,4 +1,8 @@
-// accounts.mjs —— 从 ctx.directory 的 plugin-auth.json 只读取出 marvis 账号
+// accounts.mjs —— 从 plugin-auth.json 只读取出 marvis 账号
+//
+// 0.1.3（第五轮 B1）：宿主 execute 的 ctx.directory 是**会话工作目录**（二进制实证
+//   runTool ctx.directory=process.cwd()），不是 magpie 配置目录。解析序：directory 下
+//   有 plugin-auth.json 才直接用（测试注入/显式覆盖），否则回退 magpieConfigDir()。
 //
 // 形状与 magpie-marvis 0.9.28+ 的落库契约一致（BUG #142 实测定案）：
 //   键以 "marvis#" 开头；最终形状 {type:"oauth", key, refresh, metadata}；
@@ -13,6 +17,27 @@
 
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import { homedir } from "node:os"
+
+/** magpie 配置目录：MAGPIE_CONFIG > XDG_CONFIG_HOME/magpie > ~/.config/magpie
+ *  （主口径与 provider scripts/probe-served-model.mjs 的 configDir 一致，另认 XDG）。 */
+export function magpieConfigDir() {
+  const explicit = String(process.env.MAGPIE_CONFIG ?? "").trim()
+  if (explicit) return explicit
+  const xdg = String(process.env.XDG_CONFIG_HOME ?? "").trim()
+  if (xdg) return join(xdg, "magpie")
+  return join(homedir(), ".config", "magpie")
+}
+
+/** 解析真正含 plugin-auth.json 的配置目录（第五轮 B1）：
+ *  directory（ctx.directory=会话工作目录）下有 plugin-auth.json 就用它
+ *  （保留测试注入/显式覆盖），否则回退 magpieConfigDir()——生产语义下
+ *  工作目录里没有凭据文件，旧版直接当配置目录读 → 恒「没找到账号」。 */
+function resolveAuthDir(directory) {
+  const dir = String(directory ?? "").trim()
+  if (dir && existsSync(join(dir, "plugin-auth.json"))) return dir
+  return magpieConfigDir()
+}
 
 /** 脱敏标签：首 4 + 尾 4（与 breaker.mjs accountLabelOf 同口径），不落 openid 明文 */
 export function maskId(raw) {
@@ -23,13 +48,13 @@ export function maskId(raw) {
 
 /**
  * 读出本机所有 marvis 账号（只读，不写回）。
- * @param {string} directory ctx.directory（magpie 配置目录，含 plugin-auth.json）
+ * @param {string} directory ctx.directory（会话工作目录；其下有 plugin-auth.json 时直接用，否则回退 magpieConfigDir()）
  * @returns {{file:string, list:Array<{key:string, displayName:string, label:string, credShape:string, hasRefresh:boolean, acct:{openid:string,accessToken:string,guid:string,loginType:string}}>}}
  */
 export function readMarvisAccounts(directory) {
-  const dir = String(directory ?? "").trim()
-  const file = dir ? join(dir, "plugin-auth.json") : "plugin-auth.json"
-  if (!dir || !existsSync(file)) return { file, list: [] }
+  const dir = resolveAuthDir(directory)
+  const file = join(dir, "plugin-auth.json")
+  if (!existsSync(file)) return { file, list: [] }
   let json = null
   try {
     json = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""))
@@ -81,9 +106,9 @@ export function filterAccounts(list, needle) {
  * 到期时间 / lapsed 标记。expires 归一：<1e11 当秒 epoch（老记录容错），否则毫秒。
  */
 export function readMarvisRecords(directory) {
-  const dir = String(directory ?? "").trim()
-  const file = dir ? join(dir, "plugin-auth.json") : "plugin-auth.json"
-  if (!dir || !existsSync(file)) return { file, list: [] }
+  const dir = resolveAuthDir(directory)
+  const file = join(dir, "plugin-auth.json")
+  if (!existsSync(file)) return { file, list: [] }
   let json = null
   try {
     json = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""))
@@ -95,7 +120,9 @@ export function readMarvisRecords(directory) {
     if (!key.startsWith("marvis#") || !v || typeof v !== "object") continue
     const meta = v.metadata ?? {}
     const openid = String(meta.openid ?? "")
-    const displayName = String(v.accountId || meta.nickname || "").trim() || maskId(openid) || key
+    // 第五轮 B9：openid 空时回退 key——maskId("") 返回 truthy「未指定账号」，
+    // 旧 `|| key` 是死代码，多个坏槽显示名全相同无法区分。
+    const displayName = String(v.accountId || meta.nickname || "").trim() || (openid ? maskId(openid) : key)
     const expires = Number(v.expires)
     const expiresMs =
       Number.isFinite(expires) && expires > 0

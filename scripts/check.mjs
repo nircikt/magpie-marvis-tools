@@ -27,6 +27,17 @@ const ok = (name, cond, detail = "") => {
 const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"))
 ok("package.json name = magpie-marvis-tools", pkg.name === "magpie-marvis-tools")
 ok("version 是 semver", /^\d+\.\d+\.\d+$/.test(String(pkg.version ?? "")))
+// 0.1.3（第五轮 W6）：版本同步守卫——README「当前版本 **X**」/ CHANGELOG 顶「## X」
+// 必须与 package.json version 一致（provider check.mjs ⑧b 同款；版本号本身由主控统一收口）。
+{
+  const want = String(pkg.version ?? "")
+  const readme = readFileSync(join(ROOT, "README.md"), "utf8")
+  const rm = readme.match(/当前版本\s*\*\*(\d+\.\d+\.\d+)\*\*/)
+  ok("README「当前版本」与 package.json 一致", Boolean(rm) && rm[1] === want, rm ? `现在是 ${rm[1]}，应为 ${want}` : "README 缺「当前版本 **X**」")
+  const changelog = readFileSync(join(ROOT, "CHANGELOG.md"), "utf8")
+  const cm = changelog.match(/^##\s+(\d+\.\d+\.\d+)/m)
+  ok("CHANGELOG 顶版本与 package.json 一致", Boolean(cm) && cm[1] === want, cm ? `现在是 ${cm[1]}，应为 ${want}` : "CHANGELOG 缺「## X」顶条目")
+}
 ok("type = module", pkg.type === "module")
 ok("main/exports 指向 index.mjs", pkg.main === "./index.mjs" && pkg.exports === "./index.mjs")
 ok("engines 覆盖宿主 Node", /\^22\.19\.0 \|\| >=24\.0\.0/.test(String(pkg.engines?.node ?? "")))

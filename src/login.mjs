@@ -35,7 +35,8 @@ export async function executeLoginStatus(args = {}, ctx = {}, options = {}) {
       hints.push("缺令牌或缺 openid：不可用（需重登或修复凭据）")
     }
     if (a.credShape === "oauth" && a.hasRefresh && a.usable) {
-      hints.push("可续期形状正常（oauth + key + refresh）")
+      // 第五轮轻微：老账号 oauth+access 形状同样可续期，文案按实际凭据字段给 key/access
+      hints.push(`可续期形状正常（oauth + ${a.hasKey ? "key" : "access"} + refresh）`)
     }
     return { ...a, hints }
   })

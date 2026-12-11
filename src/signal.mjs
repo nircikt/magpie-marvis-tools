@@ -11,12 +11,21 @@ export function mergeSignal(abort, timeoutMs) {
   if (!abort) return deadline
   if (typeof AbortSignal.any === "function") return AbortSignal.any([abort, deadline])
   const ctl = new AbortController()
-  const forward = () => ctl.abort()
+  // 第五轮 W1：settle 时摘掉两路监听（once 只在触发时自摘，另一路监听留在
+  //   宿主信号上是泄漏），并 ctl.abort(src.reason) 保留触发源 reason
+  //   （deadline 的 TimeoutError / 宿主的取消原因），不再裸 abort() 丢 reason。
+  const settle = (src) => {
+    abort.removeEventListener("abort", onAbort)
+    deadline.removeEventListener("abort", onDeadline)
+    ctl.abort(src.reason)
+  }
+  const onAbort = () => settle(abort)
+  const onDeadline = () => settle(deadline)
   if (abort.aborted || deadline.aborted) {
-    forward()
+    settle(abort.aborted ? abort : deadline)
     return ctl.signal
   }
-  abort.addEventListener("abort", forward, { once: true })
-  deadline.addEventListener("abort", forward, { once: true })
+  abort.addEventListener("abort", onAbort, { once: true })
+  deadline.addEventListener("abort", onDeadline, { once: true })
   return ctl.signal
 }
